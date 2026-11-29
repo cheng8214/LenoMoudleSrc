@@ -836,6 +836,78 @@ int WINAPI HWCORE_CollectInfo(HWCORE_INFO *info)
 DWORD WINAPI HWCORE_GetVersion(void) { return HWCORE_VERSION; }
 
 /* ============================================================================
+ * ★ 2026-11-29：**Linux 上的 SIO 等价物** —— /sys/class/hwmon（lm-sensors 那套）
+ * ----------------------------------------------------------------------------
+ * Windows 侧的主板温度/风扇/电压是 Super-IO 芯片读数；Linux 内核（it87 / nct6775 /
+ * f71882fg 这些驱动，源头就是 lm-sensors 项目）已经把同一批传感器暴露成 sysfs：
+ *   /sys/class/hwmon/hwmonN/tempX_input   （毫摄氏度）
+ *   /sys/class/hwmon/hwmonN/fanX_input    （RPM）
+ *   /sys/class/hwmon/hwmonN/inX_input     （毫伏）
+ * 所以这里不碰硬件，只把 sysfs 的数字换算成与 Windows 相同的口径 ✓
+ *   · 温度：毫摄氏度 / 1000 → ℃（无效值 0 / 越界一律跳过）
+ *   · 电压：毫伏 / 1000 → V
+ *   · 风扇：RPM 原值
+ * 上限：各 32 路（够用；再多也是虚拟传感器的噪声）
+ * ========================================================================== */
+#if defined(__linux__)
+#define LN_SENSOR_MAX 32
+static int   g_lnTempN = 0, g_lnFanN = 0, g_lnVoltN = 0;
+static double g_lnTemp[LN_SENSOR_MAX];
+static int   g_lnFan[LN_SENSOR_MAX];
+static double g_lnVolt[LN_SENSOR_MAX];
+static int   g_lnScanned = 0;
+
+static int LnReadMilli(const char *path, double *out)   /* 读一个整数文件，返回是否成功 */
+{
+    FILE *f = fopen(path, "rb");
+    long v = 0;
+    if (!f) return 0;
+    if (fscanf(f, "%ld", &v) != 1) { fclose(f); return 0; }
+    fclose(f);
+    if (out) *out = (double)v;
+    return 1;
+}
+
+static void LnScanHwmon(void)
+{
+    int h, i;
+    char p[256];
+    double mv;
+    if (g_lnScanned) return;
+    g_lnScanned = 1;
+    for (h = 0; h < 16 && (g_lnTempN < LN_SENSOR_MAX || g_lnFanN < LN_SENSOR_MAX); h++) {
+        /* 该 hwmon 存在吗 */
+        snprintf(p, sizeof(p), "/sys/class/hwmon/hwmon%d/name", h);
+        {
+            FILE *f = fopen(p, "rb");
+            if (!f) continue;
+            fclose(f);
+        }
+        for (i = 1; i <= 16 && g_lnTempN < LN_SENSOR_MAX; i++) {
+            snprintf(p, sizeof(p), "/sys/class/hwmon/hwmon%d/temp%d_input", h, i);
+            if (!LnReadMilli(p, &mv)) continue;
+            if (mv <= 0) continue;
+            {
+                double c = mv / 1000.0;
+                if (c > 0.0 && c <= 125.0) g_lnTemp[g_lnTempN++] = c;
+            }
+        }
+        for (i = 1; i <= 16 && g_lnFanN < LN_SENSOR_MAX; i++) {
+            snprintf(p, sizeof(p), "/sys/class/hwmon/hwmon%d/fan%d_input", h, i);
+            if (!LnReadMilli(p, &mv)) continue;
+            g_lnFan[g_lnFanN++] = (int)mv;
+        }
+        for (i = 0; i <= 16 && g_lnVoltN < LN_SENSOR_MAX; i++) {
+            snprintf(p, sizeof(p), "/sys/class/hwmon/hwmon%d/in%d_input", h, i);
+            if (!LnReadMilli(p, &mv)) continue;
+            if (mv <= 0) continue;
+            g_lnVolt[g_lnVoltN++] = mv / 1000.0;
+        }
+    }
+}
+#endif /* __linux__ */
+
+/* ============================================================================
  * ★ 2026-11-29：**Windows 专属能力的 POSIX 降级桩**（用户要求跨平台一致）
  * ----------------------------------------------------------------------------
  * 为什么要有：lib/Hw.leno 是**一套门面**，Windows/Linux/macOS 共用同一份 Leno 代码。
@@ -860,6 +932,147 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
     return -1;
 }
 
+#if defined(__linux__)
+/* ---- Linux：hwmon 真实现（见上面的 LnScanHwmon） ---- */
+int WINAPI HWCORE_GetBoardTempCount(int *count)
+{
+    LnScanHwmon();
+    if (count) *count = g_lnTempN;
+    return g_lnTempN > 0 ? 0 : -1;
+}
+
+int WINAPI HWCORE_GetBoardTemp(int index, double *celsius)
+{
+    LnScanHwmon();
+    if (!celsius || index < 0 || index >= g_lnTempN) return -2;
+    *celsius = g_lnTemp[index];
+    return 0;
+}
+
+int WINAPI HWCORE_GetSioFanCount(int *count)
+{
+    LnScanHwmon();
+    if (count) *count = g_lnFanN;
+    return g_lnFanN > 0 ? 0 : -1;
+}
+
+int WINAPI HWCORE_GetSioFanSpeed(int index, int *rpm)
+{
+    LnScanHwmon();
+    if (!rpm || index < 0 || index >= g_lnFanN) return -2;
+    *rpm = g_lnFan[index];
+    return 0;
+}
+
+int WINAPI HWCORE_GetSioVoltCount(int *count)
+{
+    LnScanHwmon();
+    if (count) *count = g_lnVoltN;
+    return g_lnVoltN > 0 ? 0 : -1;
+}
+
+int WINAPI HWCORE_GetSioVolt(int index, double *volts)
+{
+    LnScanHwmon();
+    if (!volts || index < 0 || index >= g_lnVoltN) return -2;
+    *volts = g_lnVolt[index];
+    return 0;
+}
+
+/* Linux 下超频/驱动通道没有（不走 Super-IO，也就没有"驱动装载"概念） */
+int WINAPI HWCORE_GetSioInfo(int *chipId, int *revision, int *basePort)
+{
+    (void)chipId; (void)revision; (void)basePort;
+    return -1;
+}
+
+int WINAPI HWCORE_GetSioRawId(int *chipId, int *revision, int *cfgPort)
+{
+    (void)chipId; (void)revision; (void)cfgPort;
+    return -1;
+}
+
+int WINAPI HWCORE_GetSioDrvDiag(int *stage, int *sysErr)
+{
+    (void)stage; (void)sysErr;
+    return -1;
+}
+
+int WINAPI HWCORE_GetSioTempNameId(int index) { (void)index; return 0; }
+
+int WINAPI HWCORE_GetSioModelId(void) { return 0; }
+
+int WINAPI HWCORE_GetSioVoltNameId(int index) { (void)index; return 0; }
+
+/* ---- CPU / 内存 / 电池：/proc 与 /sys/class/power_supply（psutil、gopsutil 同源） ---- */
+int WINAPI HWCORE_GetCpuLoad(int *percent)
+{
+    static long long prevTotal = 0, prevIdle = 0;
+    static int have = 0;
+    FILE *f = fopen("/proc/stat", "rb");
+    char line[256];
+    long long v[10];
+    int i;
+    long long total = 0, idle;
+    if (!f) return -1;
+    if (!fgets(line, sizeof(line), f)) { fclose(f); return -1; }
+    fclose(f);
+    memset(v, 0, sizeof(v));
+    if (sscanf(line, "cpu %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld",
+               &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9]) < 4)
+        return -1;
+    for (i = 0; i < 10; i++) total += v[i];
+    idle = v[3] + v[4];
+    if (!have) { prevTotal = total; prevIdle = idle; have = 1; if (percent) *percent = 0; return 0; }
+    {
+        long long dt = total - prevTotal, di = idle - prevIdle;
+        prevTotal = total; prevIdle = idle;
+        if (percent) {
+            if (dt <= 0) *percent = 0;
+            else {
+                int p = (int)((dt - di) * 100 / dt);
+                if (p < 0) p = 0;
+                if (p > 100) p = 100;
+                *percent = p;
+            }
+        }
+    }
+    return 0;
+}
+
+int WINAPI HWCORE_GetMemLoad(int *percent)
+{
+    FILE *f = fopen("/proc/meminfo", "rb");
+    char k[64];
+    long long val, total = 0, avail = 0;
+    char unit[16];
+    if (!f) return -1;
+    while (fscanf(f, "%63s %lld %15s", k, &val, unit) == 3) {
+        if (strcmp(k, "MemTotal:") == 0) total = val;
+        else if (strcmp(k, "MemAvailable:") == 0) avail = val;
+        if (total > 0 && avail > 0) break;
+    }
+    fclose(f);
+    if (total <= 0) return -1;
+    if (percent) *percent = (int)((total - avail) * 100 / total);
+    return 0;
+}
+
+int WINAPI HWCORE_GetBattery(int *percent, int *onAc)
+{
+    double cap = 0;
+    char st[64] = {0};
+    FILE *f;
+    if (!percent || !onAc) return -2;
+    if (!LnReadMilli("/sys/class/power_supply/BAT0/capacity", &cap)) return -1;
+    f = fopen("/sys/class/power_supply/BAT0/status", "rb");
+    if (f) { if (!fgets(st, sizeof(st), f)) st[0] = 0; fclose(f); }
+    *percent = (int)cap;
+    *onAc = (strncmp(st, "Discharging", 11) == 0) ? 0 : 1;
+    return 0;
+}
+#else
+/* ---- macOS / 其它：保持"不可用"，符号必须存在 ---- */
 int WINAPI HWCORE_GetBoardTempCount(int *count)
 {
     if (count) *count = 0;
@@ -937,6 +1150,7 @@ int WINAPI HWCORE_GetBattery(int *percent, int *onAc)
     (void)percent; (void)onAc;
     return -1;
 }
+#endif /* __linux__ */
 
 int WINAPI HWCORE_GetDiskWrittenGb(int index, double *gb)
 {
