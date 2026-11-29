@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#include <powrprof.h>
 #include <stdio.h>
 #include <string.h>
 #include <intrin.h>
@@ -142,6 +143,9 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
     unsigned long long vid = 0;
     int off0, n, haveTemp = 0, ncores = 0, k;
     int temps[HW_CPU_MAX_CORES];
+    /* ★ 2026-11-29：每逻辑核实时频率（LHM 同口径：CallNtPowerInformation 的 CurrentMhz） */
+    int mhz[HW_CPU_MAX_CORES];
+    int nmhz = 0;
     int tmin = 0, tmax = 0;
     double tsum = 0, tavg = 0, power = -1;
     CPUC_CACHE cs[8];
@@ -244,6 +248,26 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
         if (cnt > 0) tavg = tsum / cnt;
     }
 
+    /* ★ 2026-11-29：每逻辑核实时频率 —— powrprof 的 ProcessorInformation(11)，
+     *   每个逻辑处理器一条 PROCESSOR_POWER_INFORMATION（LHM 用的是同一条 API）✓ */
+    {
+        typedef struct {
+            ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState;
+        } PPI;
+        PPI ppi[HW_CPU_MAX_CORES];
+        int nn = (int)threads;
+        if (nn > HW_CPU_MAX_CORES) nn = HW_CPU_MAX_CORES;
+        memset(ppi, 0, sizeof(ppi));
+        memset(mhz, 0, sizeof(mhz));
+        if (nn > 0) {
+            LONG st = CallNtPowerInformation(11, NULL, 0, ppi, (ULONG)(sizeof(PPI) * nn));
+            if (st == 0) {
+                for (k = 0; k < nn; k++) mhz[k] = (int)ppi[k].CurrentMhz;
+                nmhz = nn;
+            }
+        }
+    }
+
     len = snprintf(tmp, sizeof(tmp),
         "{\"ok\":1,\"brand\":\"%s\",\"baseMhz\":%u,\"maxMhz\":%u,\"cores\":%u,\"threads\":%u,"
         "\"tjmaxC\":%u,\"ratio\":%u,\"curMhz\":%u",
@@ -264,6 +288,10 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
                         "\"tempMin\":%d,\"tempMax\":%d,\"tempAvg\":%.1f,", tmin, tmax, tavg);
     else
         len += snprintf(tmp + len, sizeof(tmp) - len, "\"tempMin\":null,\"tempMax\":null,\"tempAvg\":null,");
+    len += snprintf(tmp + len, sizeof(tmp) - len, "\"coreMhz\":[");
+    for (k = 0; k < nmhz; k++)
+        len += snprintf(tmp + len, sizeof(tmp) - len, "%s%d", k ? "," : "", mhz[k]);
+    len += snprintf(tmp + len, sizeof(tmp) - len, "],");
     if (power >= 0)
         len += snprintf(tmp + len, sizeof(tmp) - len, "\"powerW\":%.1f,", power);
     else

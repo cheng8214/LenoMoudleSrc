@@ -135,6 +135,19 @@ int HwDevMemLoad(int *percent)
     return 0;
 }
 
+/* ★ 2026-11-29：电池（笔记本）—— GetSystemPowerStatus：百分比 + 是否插着电
+ *   台式机 BatteryFlag == 128（无电池）⇒ 返回 -1，界面不显示这一行 ✓ */
+int HwDevBattery(int *percent, int *onAc)
+{
+    SYSTEM_POWER_STATUS s;
+    if (!percent || !onAc) return -2;
+    if (!GetSystemPowerStatus(&s)) return -1;
+    if (s.BatteryFlag == 128) return -1;
+    *percent = (s.BatteryLifePercent == 255) ? -1 : (int)s.BatteryLifePercent;
+    *onAc = (s.ACLineStatus == 1) ? 1 : 0;
+    return 0;
+}
+
 /* NVMe 累计写入量（GB）—— SMART log 偏移 0x90 起 16 字节小端，1 unit = 512,000 字节 ✓ */
 static HANDLE OpenDrive(int index);
 

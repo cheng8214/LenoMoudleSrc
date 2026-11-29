@@ -66,6 +66,8 @@ export func diskHealth(int index): Dict { return sns.diskHealth(index) }
 // ★ 2026-11-29：CPU 总占用 / 内存占用（%）；读不到 -1
 export func cpuLoad(): int { return sns.cpuLoad() }
 export func memLoad(): int { return sns.memLoad() }
+// ★ 2026-11-29：电池 {ok, percent, ac}；无电池 ok=false
+export func battery(): Dict { return sns.battery() }
 
 export func boardTempCount(): int { return sns.boardTempCount() }
 export func boardTemp(int index): float { return sns.boardTemp(index) }

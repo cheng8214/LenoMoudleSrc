@@ -165,6 +165,8 @@ HWAPI int WINAPI HWCORE_GetDiskWrittenGb(int index, double *gb);
 /* ★ 2026-11-29：CPU 总占用 / 内存占用（百分比；读不到 -1） */
 HWAPI int WINAPI HWCORE_GetCpuLoad(int *percent);
 HWAPI int WINAPI HWCORE_GetMemLoad(int *percent);
+/* ★ 2026-11-29：电池（笔记本）percent / onAc；无电池 -1 */
+HWAPI int WINAPI HWCORE_GetBattery(int *percent, int *onAc);
 HWAPI int WINAPI HWCORE_GetFanSpeed(int index, int *rpm);   /* 显卡风扇（NVAPI tach） */
 
 /* ---- 主板 SIO/EC（Nuvoton NCT6683D/6686D/6687D，经 RwDrv 端口通道） ----

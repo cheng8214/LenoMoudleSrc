@@ -85,6 +85,8 @@ int  HwDevDiskWrittenGb(int index, double *gb);
 /* ★ 2026-11-29：CPU 总占用 / 内存占用（百分比；读不到 -1） */
 int  HwDevCpuLoad(int *percent);
 int  HwDevMemLoad(int *percent);
+/* ★ 2026-11-29：电池（笔记本）；台式机/无电池返回 -1 */
+int  HwDevBattery(int *percent, int *onAc);
 int  HwDevGpuCount(void);
 int  HwDevGpuTemp(int index, double *celsius);
 int  HwDevGpuLoad(int index, int *percent);

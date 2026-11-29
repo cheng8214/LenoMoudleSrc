@@ -276,6 +276,12 @@ int WINAPI HWCORE_GetMemLoad(int *percent)
     return HwDevMemLoad(percent);
 }
 
+/* ★ 2026-11-29：电池 */
+int WINAPI HWCORE_GetBattery(int *percent, int *onAc)
+{
+    return HwDevBattery(percent, onAc);
+}
+
 /* 显卡风扇转速：桌面平台的主板风扇走 SIO/EC（见下方 HWCORE_GetSioFanSpeed），
  * 这里只负责显卡自带风扇（NVAPI tach），不支持时明确返回 -1，不给假数据。 */
 int WINAPI HWCORE_GetFanSpeed(int index, int *rpm)

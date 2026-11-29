@@ -27,6 +27,8 @@ clib hwcore {
     // ★ 2026-11-29：CPU 总占用 / 内存占用（%；读不到 -1）
     i32 HWCORE_GetCpuLoad(Ptr percent)
     i32 HWCORE_GetMemLoad(Ptr percent)
+    // ★ 2026-11-29：电池（笔记本）；无电池返回 -1
+    i32 HWCORE_GetBattery(Ptr percent, Ptr onAc)
     i32 HWCORE_GetFanSpeed(i32 index, Ptr rpm)
     i32 HWCORE_GetBoardTempCount(Ptr count)
     i32 HWCORE_GetBoardTemp(i32 index, Ptr celsius)
@@ -259,6 +261,24 @@ export func mem_load(): int {
     if (l.HWCORE_GetMemLoad(p) as int) == 0 { v = ffi.read_int(p, 0) }
     ffi.free(p)
     return v
+}
+
+// ★ 2026-11-29：电池 {ok, percent, ac}；无电池 ok=false
+export func battery(): Dict {
+    var l = lib()
+    if l == null { return {"ok": false, "percent": -1, "ac": 0} }
+    Ptr a = ffi.malloc(4)
+    Ptr b = ffi.malloc(4)
+    int rc = l.HWCORE_GetBattery(a, b) as int
+    Dict d = {"ok": false, "percent": -1, "ac": 0}
+    if rc == 0 {
+        d["ok"] = true
+        d["percent"] = ffi.read_int(a, 0)
+        d["ac"] = ffi.read_int(b, 0)
+    }
+    ffi.free(a)
+    ffi.free(b)
+    return d
 }
 
 // 显卡风扇转速（NVAPI tach）；桌面风扇请用 sio_fan_speed
