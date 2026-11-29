@@ -783,8 +783,55 @@ int WINAPI HWCORE_GetDiskTemp(int index, double *celsius)
 
 int WINAPI HWCORE_GetDiskHealth(int index, int *healthPct, int *powerOnHours)
 {
+#if defined(__linux__)
+    /* ★ 2026-11-29：Linux 内核**不把 SMART 暴露到 sysfs**（只有温度走 hwmon），
+     *   所以这里照 hdparm/smartmontools 生态的通用做法：调 `smartctl -A -H` 再解析文本。
+     *   没装 smartmontools ⇒ popen 失败 ⇒ 返回 -1（界面显示"未读取"，不报错）✓
+     *   解析口径：
+     *     · NVMe："Percentage Used: 3%"  → health = 100 - 3
+     *             "Power On Hours: 1,234"
+     *     · SATA："Power_On_Hours ... 1234"（属性表行）
+     *             "SMART overall-health self-assessment test result: PASSED" → 100
+     */
+    char dev[64], cmd[256], line[512];
+    char path[96];
+    FILE *p;
+    int pct = -1, hours = -1, health = -1;
+    if (!healthPct && !powerOnHours) return -2;
+    if (index < 0) return -2;
+    if (!NthBlockDev(index, dev, sizeof(dev))) return -1;
+    snprintf(path, sizeof(path), "/dev/%s", dev);
+    snprintf(cmd, sizeof(cmd), "smartctl -A -H %s 2>/dev/null", path);
+    p = popen(cmd, "r");
+    if (!p) return -1;
+    while (fgets(line, sizeof(line), p)) {
+        char *c;
+        if ((c = strstr(line, "Percentage Used:")) != NULL) {
+            pct = atoi(c + 16);
+        } else if ((c = strstr(line, "Power On Hours:")) != NULL) {
+            hours = atoi(c + 16);
+        } else if ((c = strstr(line, "Power_On_Hours")) != NULL) {
+            char *n = c + 15;
+            while (*n && (*n < '0' || *n > '9')) n++;
+            if (*n) hours = atoi(n);
+        } else if (strstr(line, "overall-health self-assessment test result: PASSED")) {
+            health = 100;
+        } else if (strstr(line, "overall-health self-assessment test result: FAILED")) {
+            health = 0;
+        } else if (strstr(line, "SMART Health Status: OK")) {
+            health = 100;
+        }
+    }
+    pclose(p);
+    if (pct >= 0) health = 100 - pct;
+    if (health < 0 && hours < 0) return -1;
+    if (healthPct) *healthPct = health < 0 ? 0 : health;
+    if (powerOnHours) *powerOnHours = hours < 0 ? 0 : hours;
+    return 0;
+#else
     (void)index; (void)healthPct; (void)powerOnHours;
     return -1;
+#endif
 }
 
 int WINAPI HWCORE_GetFanSpeed(int index, int *rpm)
@@ -1154,14 +1201,59 @@ int WINAPI HWCORE_GetBattery(int *percent, int *onAc)
 
 int WINAPI HWCORE_GetDiskWrittenGb(int index, double *gb)
 {
+#if defined(__linux__)
+    /* ★ 2026-11-29：NVMe 的累计写入量同样只在 SMART 里（sysfs 不给）⇒ smartctl 解析
+     *   "Data Units Written: 12,345,678 [6.32 TB]" —— 1 unit = 512,000 字节 ✓ */
+    char dev[64], cmd[256], line[512];
+    FILE *p;
+    unsigned long long units = 0;
+    if (!gb || index < 0) return -2;
+    if (!NthBlockDev(index, dev, sizeof(dev))) return -1;
+    snprintf(cmd, sizeof(cmd), "smartctl -A /dev/%s 2>/dev/null", dev);
+    p = popen(cmd, "r");
+    if (!p) return -1;
+    while (fgets(line, sizeof(line), p)) {
+        char *c = strstr(line, "Data Units Written:");
+        if (c) {
+            char *n = c + 19;
+            while (*n) {
+                if (*n >= '0' && *n <= '9') units = units * 10 + (unsigned long long)(*n - '0');
+                else if (*n == '[' || *n == '\n') break;
+                n++;
+            }
+            break;
+        }
+    }
+    pclose(p);
+    if (units == 0) return -1;
+    *gb = (double)units * 512000.0 / 1e9;
+    return 0;
+#else
     (void)index; (void)gb;
     return -1;
+#endif
 }
 
 int WINAPI HWCORE_ReadMsr(int index, unsigned *lo, unsigned *hi)
 {
+#if defined(__linux__)
+    /* ★ 2026-11-29：Linux 读 MSR 走 /dev/cpu/0/msr（需 `modprobe msr` + root）
+     *   偏移 = MSR 号 × 8，一次 pread 8 字节。打不开就返回 -1（调用方显示未读取）✓ */
+    int fd;
+    unsigned long long v = 0;
+    ssize_t n;
+    fd = open("/dev/cpu/0/msr", O_RDONLY);
+    if (fd < 0) return -1;
+    n = pread(fd, &v, sizeof(v), (off_t)((unsigned)index * 8));
+    close(fd);
+    if (n != (ssize_t)sizeof(v)) return -1;
+    if (lo) *lo = (unsigned)(v & 0xFFFFFFFFu);
+    if (hi) *hi = (unsigned)(v >> 32);
+    return 0;
+#else
     (void)index; (void)lo; (void)hi;
     return -1;
+#endif
 }
 
 const wchar_t * WINAPI HWCORE_GetVersionString(void)
