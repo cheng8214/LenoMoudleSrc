@@ -156,6 +156,8 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
     unsigned long long vid = 0;
     int off0, n, haveTemp = 0, ncores = 0, k;
     int temps[HW_CPU_MAX_CORES];
+    int perRat[HW_CPU_MAX_CORES];     /* 每逻辑核当前倍频（MSR 0x198 绑核读） */
+    int nrat2 = 0;
     /* ★ 2026-11-29：每逻辑核实时频率（LHM 同口径：CallNtPowerInformation 的 CurrentMhz） */
     int mhz[HW_CPU_MAX_CORES];
     int nmhz = 0;
@@ -206,7 +208,9 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
     if (HwCpuRdMsr(0x198, &eax, &edx)) ratio = (eax >> 8) & 0xFF;
     if (HwCpuRdMsr(0xCE, &eax, &edx)) vid = ((unsigned long long)edx << 32) | eax;
 
-    /* 每核温度 */
+    /* 每核温度 + **每核当前倍频**（★ 2026-11-29：MSR 0x198 的 bit15:8 就是当前倍频，
+     *   按线程绑核读一次即可 —— 比读 0x1AE 的"每核上限"可靠：0x1AE 在图吧 WinRing0 上
+     *   返回的是垃圾，而 0x198 实测给 41x，与 HWiNFO 一致 ✓） */
     n = (int)si.dwNumberOfProcessors;
     if (n > HW_CPU_MAX_CORES) n = HW_CPU_MAX_CORES;
     if (hasDrv && tjmax >= 60 && tjmax <= 130) {
@@ -214,6 +218,8 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
             DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1 << i);
             unsigned e2, d2;
             int valid = 0, t = 0;
+            perRat[ncores] = 0;
+            if (HwCpuRdMsr(0x198, &e2, &d2)) { perRat[ncores] = (int)((e2 >> 8) & 0xFF); }
             if (HwCpuRdMsr(0x19C, &e2, &d2)) {
                 valid = (int)((e2 >> 31) & 1);
                 {
@@ -231,6 +237,7 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
                 tsum += t;
             }
         }
+        nrat2 = ncores;
     }
 
     /* 封装功耗：0x606 单位 + 0x611 差值，采样 200ms */
@@ -368,6 +375,14 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
     len += snprintf(tmp + len, sizeof(tmp) - len, ",\"cpuid\":\"0x%08X\",\"microcode\":\"0x%X\"",
                     sig, microcode);
     len += snprintf(tmp + len, sizeof(tmp) - len, ",\"pCores\":%u,\"eCores\":%u", pCores, eCores);
+    /* ★ 每逻辑核当前倍频（MSR 0x198 绑核采样；不是"上限"，是"此刻的倍频"） */
+    len += snprintf(tmp + len, sizeof(tmp) - len, ",\"coreRatioNow\":[");
+    {
+        int j;
+        for (j = 0; j < nrat2; j++)
+            len += snprintf(tmp + len, sizeof(tmp) - len, "%s%d", j ? "," : "", perRat[j]);
+    }
+    len += snprintf(tmp + len, sizeof(tmp) - len, "]");
     len += snprintf(tmp + len, sizeof(tmp) - len, ",\"coreRatios\":[");
     {
         int j, lim = (int)physCores;
