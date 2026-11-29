@@ -153,6 +153,7 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
     unsigned r[4], eax = 0, edx = 0;
     unsigned rmax, base = 0, maxmhz = 0, physCores = 0, threads = 0;
     unsigned tjmax = 0, ratio = 0, hasDrv, i;
+    unsigned microcode = 0;
     unsigned long long vid = 0;
     int off0, n, haveTemp = 0, ncores = 0, k;
     int temps[HW_CPU_MAX_CORES];
@@ -207,6 +208,26 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
     if (hasDrv) tjmax = (eax >> 16) & 0xFF;
     if (HwCpuRdMsr(0x198, &eax, &edx)) ratio = (eax >> 8) & 0xFF;
     if (HwCpuRdMsr(0xCE, &eax, &edx)) vid = ((unsigned long long)edx << 32) | eax;
+
+    /* ★ 2026-11-29：微码修订 —— MSR 0x8B 在图吧 WinRing0 上读不到（返回 0/垃圾），
+     *   但 **注册表里有**：HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0
+     *   的 "Update Revision"（REG_BINARY，8 字节，修订号在偏移 4 的 DWORD）✓
+     *   实测本机 0x3A，与 HWiNFO 显示一致 ✓ */
+    {
+        HKEY ck = NULL;
+        BYTE rv[16];
+        DWORD rsz = sizeof(rv), rtype = 0;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                          L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                          0, KEY_READ, &ck) == ERROR_SUCCESS) {
+            if (RegQueryValueExW(ck, L"Update Revision", NULL, &rtype, rv, &rsz) == ERROR_SUCCESS
+                && rtype == REG_BINARY && rsz >= 8) {
+                microcode = (unsigned)rv[4] | ((unsigned)rv[5] << 8)
+                          | ((unsigned)rv[6] << 16) | ((unsigned)rv[7] << 24);
+            }
+            RegCloseKey(ck);
+        }
+    }
 
     /* 每核温度 + **每核当前倍频**（★ 2026-11-29：MSR 0x198 的 bit15:8 就是当前倍频，
      *   按线程绑核读一次即可 —— 比读 0x1AE 的"每核上限"可靠：0x1AE 在图吧 WinRing0 上
@@ -267,13 +288,14 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
      *   · 微码：MSR 0x8B
      *   · PL1/PL2：MSR 0x610（PKG_POWER_LIMIT），功率单位 1/8 W、时间单位 1 s
      *     低 32 位 = PL1(bit14:0 功率, bit23:16 时间)，高 32 位 = PL2（同样的位布局）✓ */
-    unsigned sig = 0, microcode = 0;
+    unsigned sig = 0;
     double pl1 = -1, pl2 = -1;
     unsigned pl1t = 0, pl2t = 0;
     { int rr[4]; __cpuid(rr, 1); sig = (unsigned)rr[0]; }
     if (hasDrv) {
         unsigned e2, d2;
-        if (HwCpuRdMsr(0x8B, &e2, &d2)) microcode = e2;
+        /* 微码优先用注册表那份（上面已填）；MSR 0x8B 只在没填上时兜底 */
+        if (microcode == 0 && HwCpuRdMsr(0x8B, &e2, &d2)) microcode = e2;
         if (HwCpuRdMsr(0x610, &e2, &d2)) {
             unsigned p1 = e2 & 0x7FFF, t1 = (e2 >> 16) & 0xFF;
             unsigned p2 = d2 & 0x7FFF, t2 = (d2 >> 16) & 0xFF;
