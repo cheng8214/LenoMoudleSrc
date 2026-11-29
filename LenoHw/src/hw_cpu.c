@@ -242,6 +242,26 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
         }
     }
 
+    /* ★ 2026-11-29：HWiNFO 那几项"静态细节"——CPUID 签名 / 微码 / 功耗上限（PL1/PL2）
+     *   · 签名：CPUID.1.EAX（0x000906F2 这种）
+     *   · 微码：MSR 0x8B
+     *   · PL1/PL2：MSR 0x610（PKG_POWER_LIMIT），功率单位 1/8 W、时间单位 1 s
+     *     低 32 位 = PL1(bit14:0 功率, bit23:16 时间)，高 32 位 = PL2（同样的位布局）✓ */
+    unsigned sig = 0, microcode = 0;
+    double pl1 = -1, pl2 = -1;
+    unsigned pl1t = 0, pl2t = 0;
+    { int rr[4]; __cpuid(rr, 1); sig = (unsigned)rr[0]; }
+    if (hasDrv) {
+        unsigned e2, d2;
+        if (HwCpuRdMsr(0x8B, &e2, &d2)) microcode = e2;
+        if (HwCpuRdMsr(0x610, &e2, &d2)) {
+            unsigned p1 = e2 & 0x7FFF, t1 = (e2 >> 16) & 0xFF;
+            unsigned p2 = d2 & 0x7FFF, t2 = (d2 >> 16) & 0xFF;
+            if (p1) { pl1 = (double)p1 / 8.0; pl1t = t1; }
+            if (p2) { pl2 = (double)p2 / 8.0; pl2t = t2; }
+        }
+    }
+
     if (haveTemp && tsum > 0) {
         int cnt = 0;
         for (k = 0; k < ncores; k++) if (temps[k] >= 0) cnt++;
@@ -275,6 +295,16 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
     if (len < 0) return -1;
     len += snprintf(tmp + len, sizeof(tmp) - len, ",\"vidRaw\":\"0x%08X\"",
                     (unsigned)(vid & 0xFFFFFFFFULL));
+    len += snprintf(tmp + len, sizeof(tmp) - len, ",\"cpuid\":\"0x%08X\",\"microcode\":\"0x%X\"",
+                    sig, microcode);
+    if (pl1 > 0)
+        len += snprintf(tmp + len, sizeof(tmp) - len, ",\"pl1W\":%.1f,\"pl1S\":%u", pl1, pl1t);
+    else
+        len += snprintf(tmp + len, sizeof(tmp) - len, ",\"pl1W\":null,\"pl1S\":0");
+    if (pl2 > 0)
+        len += snprintf(tmp + len, sizeof(tmp) - len, ",\"pl2W\":%.1f,\"pl2S\":%u", pl2, pl2t);
+    else
+        len += snprintf(tmp + len, sizeof(tmp) - len, ",\"pl2W\":null,\"pl2S\":0");
     len += snprintf(tmp + len, sizeof(tmp) - len, ",\"l1dKb\":%llu", HwCpuCacheKb(cs, ncs, 1, 1));
     len += snprintf(tmp + len, sizeof(tmp) - len, ",\"l1iKb\":%llu", HwCpuCacheKb(cs, ncs, 1, 0));
     len += snprintf(tmp + len, sizeof(tmp) - len, ",\"l2Kb\":%llu", HwCpuCacheKb(cs, ncs, 2, 0));
