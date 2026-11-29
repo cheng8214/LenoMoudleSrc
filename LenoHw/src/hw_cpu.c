@@ -13,6 +13,7 @@
 #include <winioctl.h>
 #include <powrprof.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <intrin.h>
 #include "hwcore.h"
@@ -262,6 +263,63 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
         }
     }
 
+    /* ★ 2026-11-29：P/E 核拆分 —— GetLogicalProcessorInformationEx(RelationProcessorCore)
+     *   的 EfficiencyClass：实测 i5-14400F（6P+4E）给出 6 个 1 + 4 个 0 ⇒
+     *   **数值大的那组是 P 核**（与"Efficiency 越大越省电"的直觉相反，按实测为准）。
+     *   只有一组（非混合架构）⇒ 全算 P 核，E 核 0 ✓ */
+    unsigned pCores = 0, eCores = 0;
+    {
+        DWORD lsz = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &lsz);
+        if (lsz > 0) {
+            BYTE *lb = (BYTE *)malloc(lsz);
+            if (lb && GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                                       (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)lb, &lsz)) {
+                DWORD off = 0;
+                int cntByClass[8] = { 0 };
+                int maxCls = -1, minCls = 99, ci;
+                while (off < lsz) {
+                    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *pp =
+                        (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(lb + off);
+                    if (pp->Relationship == RelationProcessorCore) {
+                        int ec = (int)pp->Processor.EfficiencyClass;
+                        if (ec >= 0 && ec < 8) cntByClass[ec]++;
+                        if (ec > maxCls) maxCls = ec;
+                        if (ec < minCls) minCls = ec;
+                    }
+                    if (pp->Size == 0) break;
+                    off += pp->Size;
+                }
+                if (maxCls >= 0) {
+                    if (maxCls == minCls) {
+                        pCores = (unsigned)cntByClass[maxCls];
+                    } else {
+                        pCores = (unsigned)cntByClass[maxCls];
+                        for (ci = minCls; ci < maxCls; ci++) eCores += (unsigned)cntByClass[ci];
+                    }
+                }
+            }
+            free(lb);
+        }
+    }
+
+    /* ★ 2026-11-29：每核倍频上限 —— MSR 0x1AE（物理核 0-7）与 0x1AD（8-15），
+     *   每个字节一项（8 位倍频）。HWiNFO 的「最大每核心倍频限制（当前）」就是这两个 MSR ✓ */
+    int ratios[HW_CPU_MAX_CORES];
+    int nrat = 0;
+    if (hasDrv) {
+        unsigned e2 = 0, d2 = 0;
+        int j;
+        if (HwCpuRdMsr(0x1AE, &e2, &d2)) {
+            for (j = 0; j < 4 && nrat < HW_CPU_MAX_CORES; j++) ratios[nrat++] = (int)((e2 >> (8 * j)) & 0xFF);
+            for (j = 0; j < 4 && nrat < HW_CPU_MAX_CORES; j++) ratios[nrat++] = (int)((d2 >> (8 * j)) & 0xFF);
+        }
+        if (HwCpuRdMsr(0x1AD, &e2, &d2)) {
+            for (j = 0; j < 4 && nrat < HW_CPU_MAX_CORES; j++) ratios[nrat++] = (int)((e2 >> (8 * j)) & 0xFF);
+            for (j = 0; j < 4 && nrat < HW_CPU_MAX_CORES; j++) ratios[nrat++] = (int)((d2 >> (8 * j)) & 0xFF);
+        }
+    }
+
     if (haveTemp && tsum > 0) {
         int cnt = 0;
         for (k = 0; k < ncores; k++) if (temps[k] >= 0) cnt++;
@@ -297,6 +355,15 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
                     (unsigned)(vid & 0xFFFFFFFFULL));
     len += snprintf(tmp + len, sizeof(tmp) - len, ",\"cpuid\":\"0x%08X\",\"microcode\":\"0x%X\"",
                     sig, microcode);
+    len += snprintf(tmp + len, sizeof(tmp) - len, ",\"pCores\":%u,\"eCores\":%u", pCores, eCores);
+    len += snprintf(tmp + len, sizeof(tmp) - len, ",\"coreRatios\":[");
+    {
+        int j, lim = (int)physCores;
+        if (lim <= 0) lim = nrat;
+        for (j = 0; j < nrat && j < lim; j++)
+            len += snprintf(tmp + len, sizeof(tmp) - len, "%s%d", j ? "," : "", ratios[j]);
+    }
+    len += snprintf(tmp + len, sizeof(tmp) - len, "]");
     if (pl1 > 0)
         len += snprintf(tmp + len, sizeof(tmp) - len, ",\"pl1W\":%.1f,\"pl1S\":%u", pl1, pl1t);
     else
