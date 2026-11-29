@@ -146,8 +146,53 @@ int WINAPI HWCORE_ReadMsr(int index, unsigned *lo, unsigned *hi)
     return 0;
 }
 
+/* ★ 2026-11-29：CpuInfoJson 的缓存（见函数末尾的说明：不缓存的话每秒卡 200ms） */
+static char      g_cpuCache[4096];
+static int       g_cpuCacheLen = 0;
+static ULONGLONG g_cpuCacheAt = 0;
+/* 缓存 500ms：功耗是后台线程采的（不在本函数里 sleep），所以短缓存也不会卡；
+ *   太短则每秒都跑一遍逐核 MSR 采样（~4ms），太长则功耗明明采到了还显示 null ✓ */
+#define CPU_CACHE_MS 500
+
+/* ★ 2026-11-29：封装功耗的**后台采样**（详见 CpuInfoJson 里那段说明） */
+static volatile double    g_powerW = -1.0;
+static volatile LONG      g_powerBusy = 0;
+static volatile ULONGLONG g_powerAt = 0;
+
+static DWORD WINAPI HwCpuPowerThread(LPVOID param)
+{
+    unsigned esu = 0, eax = 0, edx = 0;
+    (void)param;
+    if (HwCpuRdMsr(0x606, &eax, &edx)) esu = (eax >> 8) & 0x1F;   /* 能耗单位 */
+    if (esu && HwCpuRdMsr(0x611, &eax, &edx)) {
+        unsigned long long e0 = ((unsigned long long)edx << 32) | eax, e1;
+        LARGE_INTEGER f, t0, t1;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&t0);
+        Sleep(120);
+        if (HwCpuRdMsr(0x611, &eax, &edx)) {
+            e1 = ((unsigned long long)edx << 32) | eax;
+            QueryPerformanceCounter(&t1);
+            {
+                double dt = (double)(t1.QuadPart - t0.QuadPart) / (double)f.QuadPart;
+                if (dt > 0.05)
+                    g_powerW = (double)(e1 - e0) / (double)(1u << esu) / dt;
+            }
+        }
+    }
+    InterlockedExchange(&g_powerBusy, 0);
+    return 0;
+}
+
 int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
 {
+    /* 命中缓存就直接返回（界面每秒调用也不会阻塞） */
+    if (g_cpuCacheLen > 0 && GetTickCount64() - g_cpuCacheAt < CPU_CACHE_MS) {
+        if (!buf || cch <= 0) return -2;
+        if (g_cpuCacheLen >= cch) return -g_cpuCacheLen;
+        memcpy(buf, g_cpuCache, (size_t)g_cpuCacheLen + 1);
+        return g_cpuCacheLen;
+    }
     char brand[64] = { 0 };
     char tmp[4096];
     unsigned r[4], eax = 0, edx = 0;
@@ -261,26 +306,22 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
         nrat2 = ncores;
     }
 
-    /* 封装功耗：0x606 单位 + 0x611 差值，采样 200ms */
+    /* 封装功耗：0x606 单位 + 0x611 差值 —— ★ 2026-11-29 改成**后台线程采样**：
+     *   以前在这里 Sleep(120~200) 等能耗计数器，调用方（界面每秒重建）就被拖住 ⇒ 卡顿 ✗
+     *   现在：需要刷新时起一个 detached 线程去采（自带 120ms 间隔），本函数只读上次结果 ✓ */
     if (hasDrv) {
-        unsigned esu = 0;
-        if (HwCpuRdMsr(0x606, &eax, &edx)) esu = (eax >> 8) & 0x1F;
-        if (esu && HwCpuRdMsr(0x611, &eax, &edx)) {
-            unsigned long long e0 = ((unsigned long long)edx << 32) | eax, e1;
-            LARGE_INTEGER f, t0, t1;
-            QueryPerformanceFrequency(&f);
-            QueryPerformanceCounter(&t0);
-            Sleep(200);
-            if (HwCpuRdMsr(0x611, &eax, &edx)) {
-                e1 = ((unsigned long long)edx << 32) | eax;
-                QueryPerformanceCounter(&t1);
+        ULONGLONG now = GetTickCount64();
+        if (g_powerBusy == 0 && now - g_powerAt > 1000) {
+            if (InterlockedCompareExchange(&g_powerBusy, 1, 0) == 0) {
+                g_powerAt = now;
                 {
-                    double dt = (double)(t1.QuadPart - t0.QuadPart) / (double)f.QuadPart;
-                    double de = (double)(e1 - e0) / (double)(1u << esu);
-                    if (dt > 0.05) power = de / dt;
+                    HANDLE th = CreateThread(NULL, 0, HwCpuPowerThread, NULL, 0, NULL);
+                    if (th) CloseHandle(th);
+                    else InterlockedExchange(&g_powerBusy, 0);
                 }
             }
         }
+        power = g_powerW;
     }
 
     /* ★ 2026-11-29：HWiNFO 那几项"静态细节"——CPUID 签名 / 微码 / 功耗上限（PL1/PL2）
@@ -448,5 +489,15 @@ int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
     if (len < 0) return -1;
     if (len >= cch) return -len;      /* 绝对值即所需字节数（含结尾 0） */
     memcpy(buf, tmp, (size_t)len + 1);
+    /* ★ 2026-11-29：**结果缓存**（用户实测：切到「处理器」页会卡）。
+     *   原因：本函数里为了算封装功耗要 Sleep(200) 采样 RAPL，外加逐核绑核读 MSR；
+     *   界面每秒重建一次 ⇒ 每秒卡 200ms ✗
+     *   现在缓存 2 秒：界面照常每秒调用，但只有每 2 秒才会真正采一次 ✓
+     *   （温度/倍频最多滞后 2 秒，对这种静态详情页完全够用） */
+    if (len < (int)sizeof(g_cpuCache)) {
+        memcpy(g_cpuCache, tmp, (size_t)len + 1);
+        g_cpuCacheLen = len;
+        g_cpuCacheAt = GetTickCount64();
+    }
     return len;
 }
