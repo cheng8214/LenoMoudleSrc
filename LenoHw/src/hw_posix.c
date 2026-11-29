@@ -1,0 +1,843 @@
+/*
+ * hw_posix.c -- Linux / macOS 后端，实现与 Windows 版相同的导出
+ *
+ * Linux：/sys/class/dmi（固件层）、/proc/cpuinfo 与 /proc/meminfo、
+ *        /sys/block（磁盘）、/sys/class/net（网卡）、/proc/asound（声卡）、
+ *        /sys/class/drm（显卡 GPU id、eDP/LVDS 的 EDID）
+ * macOS：sysctl（hw.model / hw.memsize / machdep.cpu.brand_string / kern.osproductversion）
+ *
+ * 没有驱动、不要求 root；拿不到的字段留空并在 warnings 里写明降级原因。
+ * 编译：gcc -O2 -fPIC -shared -o libhwcore.so src/hw_posix.c -I. -DHWCORE_EXPORTS
+ */
+#ifndef _WIN32
+
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <wctype.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <ctype.h>
+#include <math.h>
+#include <strings.h>
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+#include "hwcore.h"
+
+static wchar_t g_nameKey[HWCORE_MAX_NAME_MAP][64];
+static wchar_t g_nameVal[HWCORE_MAX_NAME_MAP][64];
+static int     g_nameCount;
+
+/* ---------------- 工具 ---------------- */
+static void CopyW(wchar_t *dst, size_t cch, const wchar_t *src)
+{
+    if (!dst || !cch) return;
+    if (!src) { dst[0] = 0; return; }
+    wcsncpy(dst, src, cch - 1);
+    dst[cch - 1] = 0;
+}
+
+static void TrimW(wchar_t *s)
+{
+    size_t n = wcslen(s);
+    while (n && iswspace(s[n - 1])) s[--n] = 0;
+    size_t i = 0;
+    while (s[i] && iswspace(s[i])) i++;
+    if (i) wmemmove(s, s + i, wcslen(s + i) + 1);
+}
+
+/* UTF-8 -> wchar_t（不依赖 setlocale，避免污染宿主进程） */
+static void Utf8ToW(const char *in, wchar_t *out, int cch)
+{
+    int n = 0;
+    const unsigned char *p = (const unsigned char *)in;
+    while (*p && n < cch - 1) {
+        unsigned c = *p;
+        int extra = 0; unsigned cp = 0;
+        if (c < 0x80)        { cp = c; p++; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; extra = 1; p++; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; extra = 2; p++; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; p++; }
+        else { p++; continue; }
+        for (int i = 0; i < extra && *p; i++) { cp = (cp << 6) | (*p & 0x3F); p++; }
+        out[n++] = (wchar_t)cp;
+    }
+    out[n] = 0;
+}
+
+static void Warn(HWCORE_INFO *info, const wchar_t *msg)
+{
+    if (!info || !msg) return;
+    size_t n = wcslen(info->warnings), m = wcslen(msg);
+    if (n + m + 3 >= 512) return;
+    if (n) { info->warnings[n++] = L';'; info->warnings[n++] = L' '; }
+    wmemcpy(info->warnings + n, msg, m + 1);
+}
+
+/* 读一行文本文件 */
+static int ReadLineFile(const char *path, char *buf, int cch)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, (size_t)cch - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char *nl = strpbrk(buf, "\r\n");
+    if (nl) *nl = 0;
+    return (int)strlen(buf);
+}
+
+static void ReadText(const char *path, wchar_t *out, int cch)
+{
+    char buf[512];
+    out[0] = 0;
+    if (ReadLineFile(path, buf, sizeof(buf)) > 0) {
+        Utf8ToW(buf, out, cch);
+        TrimW(out);
+    }
+}
+
+static unsigned long long ReadU64(const char *path)
+{
+    char buf[64];
+    if (ReadLineFile(path, buf, sizeof(buf)) <= 0) return 0;
+    return strtoull(buf, NULL, 10);
+}
+
+/* ---------------- 名称表（内部用） ---------------- */
+static BOOL NameResolve(const wchar_t *key, wchar_t *out, int cch)
+{
+    for (int i = 0; i < g_nameCount; i++)
+        if (!wcscasecmp(g_nameKey[i], key)) { CopyW(out, cch, g_nameVal[i]); return TRUE; }
+    return FALSE;
+}
+
+static void ResetInfo(HWCORE_INFO *info)
+{
+    if (!info) return;
+    memset(info, 0, sizeof(*info));
+    info->diskIsSsd = -1;
+}
+
+/* ---------------- PCI id -> 名称（用系统 pci.ids，没有就退回 ID） ---------------- */
+static const char *PciIdsPath(void)
+{
+    static const char *cand[] = {
+        "/usr/share/hwdata/pci.ids",
+        "/usr/share/misc/pci.ids",
+        "/usr/share/pci.ids",
+        "/usr/local/share/pci.ids",
+    };
+    for (unsigned i = 0; i < sizeof(cand) / sizeof(cand[0]); i++)
+        if (access(cand[i], R_OK) == 0) return cand[i];
+    return NULL;
+}
+
+static BOOL PciLookup(const char *ven, const char *dev, wchar_t *out, int cch)
+{
+    const char *path = PciIdsPath();
+    if (!path || !ven || !dev) return FALSE;
+    FILE *f = fopen(path, "rb");
+    if (!f) return FALSE;
+    char line[256], want[8] = { 0 };
+    /* 统一成小写十六进制比较 */
+    for (int i = 0; i < 4 && ven[i]; i++) want[i] = (char)tolower(ven[i]);
+    BOOL inVendor = FALSE, hit = FALSE;
+    char devWant[8] = { 0 };
+    for (int i = 0; i < 4 && dev[i]; i++) devWant[i] = (char)tolower(dev[i]);
+
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        if (line[0] != '\t') {                     /* 厂商行：4 位 id + 空格 + 名称 */
+            char id[8] = { 0 };
+            if (sscanf(line, "%7s", id) == 1) {
+                for (char *p = id; *p; p++) *p = (char)tolower(*p);
+                inVendor = (strcmp(id, want) == 0);
+            }
+        } else if (inVendor && line[1] != '\t') {   /* 设备行 */
+            char id[8] = { 0 };
+            if (sscanf(line + 1, "%7s", id) == 1) {
+                for (char *p = id; *p; p++) *p = (char)tolower(*p);
+                if (strcmp(id, devWant) == 0) {
+                    const char *name = strstr(line, "  ");
+                    if (name) {
+                        while (*name == ' ' || *name == '\t') name++;
+                        Utf8ToW(name, out, cch);
+                        TrimW(out);
+                        hit = (out[0] != 0);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    fclose(f);
+    return hit;
+}
+
+/* ---------------- 各字段：Linux ---------------- */
+#if defined(__linux__)
+
+static void FillDmi(HWCORE_INFO *info)
+{
+    wchar_t sysV[64] = L"", sysP[64] = L"", bbV[64] = L"", bbP[64] = L"", chassis[16] = L"";
+    ReadText("/sys/class/dmi/id/sys_vendor",       sysV, 64);
+    ReadText("/sys/class/dmi/id/product_name",     sysP, 64);
+    ReadText("/sys/class/dmi/id/board_vendor",     bbV, 64);
+    ReadText("/sys/class/dmi/id/board_name",       bbP, 64);
+    ReadText("/sys/class/dmi/id/chassis_type",     chassis, 16);
+    ReadText("/sys/class/dmi/id/bios_vendor",      info->biosVendor, 64);
+    ReadText("/sys/class/dmi/id/bios_version",     info->biosVersion, 96);
+    ReadText("/sys/class/dmi/id/bios_date",        info->biosDate, 32);
+
+    if (sysP[0]) {
+        const wchar_t *kind = L"电脑";
+        int ct = (int)wcstol(chassis, NULL, 10);
+        if (ct == 3 || ct == 4 || ct == 5 || ct == 6 || ct == 7 || ct == 15 || ct == 16) kind = L"台式电脑";
+        else if (ct == 8 || ct == 9 || ct == 10 || ct == 14) kind = L"笔记本";
+        swprintf(info->machine, HWCORE_TXT, L"%s %s %s", sysV[0] ? sysV : L"", sysP, kind);
+        TrimW(info->machine);
+        info->srcMachine = HS_SMBIOS;
+    } else {
+        CopyW(info->machine, HWCORE_TXT, L"未知机型（无 DMI）");
+        info->srcMachine = HS_NONE;
+    }
+
+    if (bbP[0]) {
+        swprintf(info->board, HWCORE_TXT, L"%s %s（BIOS %s）", bbV, bbP, info->biosVersion);
+        TrimW(info->board);
+        info->srcBoard = HS_SMBIOS;
+    } else {
+        CopyW(info->board, HWCORE_TXT, L"未检测到主板");
+        info->srcBoard = HS_NONE;
+    }
+    info->srcBios = info->biosVersion[0] ? HS_SMBIOS : HS_NONE;
+}
+
+static void FillCpu(HWCORE_INFO *info)
+{
+    FILE *f = fopen("/proc/cpuinfo", "rb");
+    wchar_t name[160] = L"", vendor[32] = L"";
+    int cores = 0;
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            if (!strncasecmp(line, "model name", 10) && !name[0]) {
+                char *v = strchr(line, ':');
+                if (v) { Utf8ToW(v + 1, name, 160); TrimW(name); }
+            } else if (!strncasecmp(line, "vendor_id", 9) && !vendor[0]) {
+                char *v = strchr(line, ':');
+                if (v) { Utf8ToW(v + 1, vendor, 32); TrimW(vendor); }
+            } else if (!strncasecmp(line, "cpu cores", 9)) {
+                char *v = strchr(line, ':');
+                if (v && !cores) cores = atoi(v + 1);
+            }
+        }
+        fclose(f);
+    }
+    long threads = sysconf(_SC_NPROCESSORS_ONLN);
+    if (!name[0]) CopyW(name, 160, L"未知处理器");
+    if (!cores) cores = (int)(threads > 0 ? threads : 1);
+
+    /* 基准频率：cpufreq 基频（kHz） */
+    unsigned long long khz = ReadU64("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency");
+    if (!khz) khz = ReadU64("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq");
+    if (khz) info->cpuBaseMhz = (int)(khz / 1000);
+    info->cpuMhz = info->cpuBaseMhz;
+    info->cpuCores = cores;
+    info->cpuThreads = (int)threads;
+    CopyW(info->cpuVendor, 32, vendor);
+    CopyW(info->cpuBrand, 128, name);
+    swprintf(info->cpu, HWCORE_TXT, L"%s（%d 核 %d 线程）", name, cores, (int)threads);
+    info->srcCpu = HS_SYSFS;
+}
+
+static void FillMem(HWCORE_INFO *info)
+{
+    FILE *f = fopen("/proc/meminfo", "rb");
+    unsigned long long kb = 0;
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (!strncmp(line, "MemTotal:", 9)) { kb = strtoull(line + 9, NULL, 10); break; }
+        }
+        fclose(f);
+    }
+    if (!kb) { CopyW(info->memSummary, HWCORE_TXT, L"未知"); Warn(info, L"/proc/meminfo 读取失败"); return; }
+    info->memTotalMB = kb / 1024ull;
+    swprintf(info->memSummary, HWCORE_TXT, L"%llu GB",
+             (kb + 512ull * 1024ull) / (1024ull * 1024ull));
+    info->srcMem = HS_SYSFS;
+    Warn(info, L"Linux 无权限读 DMI Type17，仅内存总量（root + dmidecode 可细化）");
+}
+
+static void FillGpu(HWCORE_INFO *info)
+{
+    DIR *d = opendir("/sys/class/drm");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, "card", 4) != 0 || strchr(e->d_name, '-')) continue;
+        char path[256];
+        char uevent[512];
+        snprintf(path, sizeof(path), "/sys/class/drm/%s/device/uevent", e->d_name);
+        if (ReadLineFile(path, uevent, sizeof(uevent)) <= 0) continue;
+
+        char ven[8] = { 0 }, dev[8] = { 0 };
+        char *p = strstr(uevent, "PCI_ID=");
+        if (!p) continue;
+        if (sscanf(p + 7, "%7[^:]:%7s", ven, dev) != 2) continue;
+
+        wchar_t venW[8] = L"", devW[8] = L"";
+        Utf8ToW(ven, venW, 8);
+        Utf8ToW(dev, devW, 8);
+
+        wchar_t name[160] = L"";
+        if (!PciLookup(ven, dev, name, 160)) {
+            wchar_t vn[64] = L"";
+            if (!NameResolve(venW, vn, 64)) {
+                if (!wcscasecmp(L"10de", venW)) CopyW(vn, 64, L"NVIDIA");
+                else if (!wcscasecmp(L"1002", venW)) CopyW(vn, 64, L"AMD");
+                else if (!wcscasecmp(L"8086", venW)) CopyW(vn, 64, L"英特尔");
+            }
+            swprintf(name, 160, L"%s GPU %s:%s", vn, venW, devW);
+        }
+        CopyW(info->gpu, HWCORE_TXT, name);
+        swprintf(info->gpuPnpId, 160, L"PCI%cVEN_%s&DEV_%s", (wchar_t)92, venW, devW);
+        info->srcGpu = HS_PNP;
+        break;
+    }
+    closedir(d);
+    if (!info->gpu[0]) { CopyW(info->gpu, HWCORE_TXT, L"未检测到显卡"); Warn(info, L"无 /sys/class/drm 信息"); }
+}
+
+static void FillDisk(HWCORE_INFO *info)
+{
+    DIR *d = opendir("/sys/block");
+    struct dirent *e;
+    if (!d) return;
+    while ((e = readdir(d))) {
+        char path[320];
+        char model[128] = { 0 };
+        unsigned long long sectors, bytes, gb;
+        int rot;
+        wchar_t modelW[128] = L"";
+        const wchar_t *kind;
+        BOOL hasCap;
+
+        if (e->d_name[0] == '.') continue;
+        if (!strncmp(e->d_name, "loop", 4) || !strncmp(e->d_name, "ram", 3) ||
+            !strncmp(e->d_name, "dm-", 3)   || !strncmp(e->d_name, "md", 2)) continue;
+
+        snprintf(path, sizeof(path), "/sys/block/%s/device/model", e->d_name);
+        ReadLineFile(path, model, sizeof(model));
+        if (!model[0]) {
+            snprintf(path, sizeof(path), "/sys/block/%s/device/../model", e->d_name);
+            ReadLineFile(path, model, sizeof(model));
+        }
+        if (!model[0]) continue;
+
+        snprintf(path, sizeof(path), "/sys/block/%s/size", e->d_name);
+        sectors = ReadU64(path);
+        if (!sectors) continue;
+
+        Utf8ToW(model, modelW, 128);
+        TrimW(modelW);
+
+        snprintf(path, sizeof(path), "/sys/block/%s/queue/rotational", e->d_name);
+        rot = (int)ReadU64(path);
+        info->diskIsSsd = rot ? 0 : 1;
+
+        bytes = sectors * 512ull;
+        info->diskBytes = bytes;
+        gb = (bytes + 500000000ull) / 1000000000ull;
+        kind = info->diskIsSsd ? L"固态硬盘" : L"机械硬盘";
+        hasCap = (wcsstr(modelW, L"TB") || wcsstr(modelW, L"GB"));
+        if (gb >= 1000 && !hasCap) {
+            wchar_t cap[32];
+            swprintf(cap, 32, L"%.0fTB", (double)gb / 1000.0);
+            swprintf(info->disk, HWCORE_TXT, L"%s %s（%llu GB / %s）", modelW, cap, gb, kind);
+        } else {
+            swprintf(info->disk, HWCORE_TXT, L"%s（%llu GB / %s）", modelW, gb, kind);
+        }
+        TrimW(info->disk);
+        info->srcDisk = HS_SYSFS;
+        break;
+    }
+    closedir(d);
+    if (!info->disk[0]) { CopyW(info->disk, HWCORE_TXT, L"未检测到硬盘"); Warn(info, L"/sys/block 无固定磁盘"); }
+}
+
+static void FillNet(HWCORE_INFO *info)
+{
+    DIR *d = opendir("/sys/class/net");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' || !strcmp(e->d_name, "lo")) continue;
+        char path[320], uevent[512] = { 0 };
+        snprintf(path, sizeof(path), "/sys/class/net/%s/device/uevent", e->d_name);
+        if (ReadLineFile(path, uevent, sizeof(uevent)) <= 0) continue;   /* 虚拟口没有 device */
+
+        char ven[8] = { 0 }, dev[8] = { 0 };
+        char *p = strstr(uevent, "PCI_ID=");
+        if (p) sscanf(p + 7, "%7[^:]:%7s", ven, dev);
+
+        wchar_t name[160] = L"";
+        if (ven[0] && !PciLookup(ven, dev, name, 160)) {
+            Utf8ToW(e->d_name, name, 160);
+        }
+        if (!name[0]) Utf8ToW(e->d_name, name, 160);
+        CopyW(info->net, HWCORE_TXT, name);
+        info->srcNet = HS_SYSFS;
+        break;
+    }
+    closedir(d);
+    if (!info->net[0]) { CopyW(info->net, HWCORE_TXT, L"未检测到物理网卡"); Warn(info, L"/sys/class/net 无物理口"); }
+}
+
+static void FillAudio(HWCORE_INFO *info)
+{
+    FILE *f = fopen("/proc/asound/cards", "rb");
+    if (!f) { CopyW(info->audio, HWCORE_TXT, L"未检测到声卡"); return; }
+    char line[256];
+    wchar_t best[160] = L"";
+    while (fgets(line, sizeof(line), f)) {
+        char *br = strchr(line, '[');
+        char *dash = strstr(line, " - ");
+        if (!br || !dash) continue;
+        char name[160];
+        snprintf(name, sizeof(name), "%s", dash + 3);
+        char *nl = strpbrk(name, "\r\n");
+        if (nl) *nl = 0;
+        Utf8ToW(name, best, 160);
+        TrimW(best);
+        if (best[0]) break;
+    }
+    fclose(f);
+    if (best[0]) { CopyW(info->audio, HWCORE_TXT, best); info->srcAudio = HS_SYSFS; }
+    else { CopyW(info->audio, HWCORE_TXT, L"未检测到声卡"); }
+}
+
+static void FillMonitor(HWCORE_INFO *info)
+{
+    DIR *d = opendir("/sys/class/drm");
+    if (!d) return;
+    struct dirent *e;
+    int count = 0;
+    wchar_t first[160] = L"";
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, "card", 4) != 0) continue;
+        if (!strchr(e->d_name, '-')) continue;
+        char path[320];
+        snprintf(path, sizeof(path), "/sys/class/drm/%s/status", e->d_name);
+        char st[32] = { 0 };
+        if (ReadLineFile(path, st, sizeof(st)) <= 0 || strcmp(st, "connected") != 0) continue;
+        count++;
+
+        snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", e->d_name);
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        unsigned char edid[512];
+        size_t n = fread(edid, 1, sizeof(edid), f);
+        fclose(f);
+        if (n < 0x48) continue;
+
+        wchar_t nm[64] = L"";
+        for (int blk = 0x36; blk + 18 <= 0x6E; blk += 18) {
+            if (edid[blk] == 0 && edid[blk + 1] == 0 && edid[blk + 3] == 0xFC) {
+                int k = 0;
+                for (int t = 5; t < 18 && edid[blk + t] && edid[blk + t] != 0x0A && k < 63; t++)
+                    nm[k++] = (wchar_t)edid[blk + t];
+                nm[k] = 0;
+                break;
+            }
+        }
+        int hcm = edid[0x15], vcm = edid[0x16];
+        double inch = (hcm > 0 && vcm > 0) ? sqrt((double)hcm * hcm + (double)vcm * vcm) / 2.54 : 0;
+        if (!first[0]) {
+            if (nm[0] && inch > 0) swprintf(first, 160, L"%s（%.1f 英寸）", nm, inch);
+            else CopyW(first, 160, nm);
+            info->monitorInch = inch;
+        }
+    }
+    closedir(d);
+    info->monitorCount = count;
+    if (first[0]) { CopyW(info->monitor, HWCORE_TXT, first); info->srcMonitor = HS_SYSFS; }
+    else { CopyW(info->monitor, HWCORE_TXT, L"未检测到显示器"); }
+}
+
+static void FillMisc(HWCORE_INFO *info)
+{
+    /* 系统：/etc/os-release */
+    FILE *f = fopen("/etc/os-release", "rb");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (!strncmp(line, "PRETTY_NAME=", 12)) {
+                char *v = line + 12;
+                char *q = strpbrk(v, "\r\n");
+                if (q) *q = 0;
+                if (*v == '"') { v++; char *e2 = strchr(v, '"'); if (e2) *e2 = 0; }
+                Utf8ToW(v, info->os, HWCORE_TXT);
+                info->srcOs = HS_SYSFS;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    if (!info->os[0]) CopyW(info->os, HWCORE_TXT, L"Linux");
+}
+
+#elif defined(__APPLE__)
+
+static void SysctlStr(const char *name, wchar_t *out, int cch)
+{
+    char buf[512]; size_t len = sizeof(buf);
+    out[0] = 0;
+    if (sysctlbyname(name, buf, &len, NULL, 0) == 0 && len) {
+        Utf8ToW(buf, out, cch);
+        TrimW(out);
+    }
+}
+
+static void FillMac(HWCORE_INFO *info)
+{
+    wchar_t model[128] = L""; SysctlStr("hw.model", model, 128);
+    CopyW(info->machine, HWCORE_TXT, model[0] ? model : L"Mac");
+    info->srcMachine = HS_SYSFS;
+
+    uint64_t memsize = 0; size_t len = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) == 0 && memsize) {
+        info->memTotalMB = memsize / (1024ull * 1024ull);
+        swprintf(info->memSummary, HWCORE_TXT, L"%llu GB", memsize / (1024ull * 1024ull * 1024ull));
+        info->srcMem = HS_SYSFS;
+    }
+
+    wchar_t brand[128] = L""; SysctlStr("machdep.cpu.brand_string", brand, 128);
+    int ncpu = 0; len = sizeof(ncpu);
+    sysctlbyname("hw.ncpu", &ncpu, &len, NULL, 0);
+    if (brand[0]) {
+        swprintf(info->cpu, HWCORE_TXT, L"%s（%d 核）", brand, ncpu > 0 ? ncpu : 1);
+        info->cpuCores = ncpu;
+        info->cpuThreads = ncpu;
+        info->srcCpu = HS_SYSFS;
+    }
+
+    wchar_t ver[64] = L""; SysctlStr("kern.osproductversion", ver, 64);
+    wchar_t build[64] = L""; SysctlStr("kern.osversion", build, 64);
+    swprintf(info->os, HWCORE_TXT, L"macOS %s（%s）", ver[0] ? ver : L"—", build[0] ? build : L"—");
+    info->srcOs = HS_SYSFS;
+
+    CopyW(info->board, HWCORE_TXT, model);
+    info->srcBoard = HS_SYSFS;
+
+    CopyW(info->gpu, HWCORE_TXT, L"未检测到显卡");
+    CopyW(info->disk, HWCORE_TXT, L"未检测到硬盘");
+    CopyW(info->monitor, HWCORE_TXT, L"未检测到显示器");
+    CopyW(info->net, HWCORE_TXT, L"未检测到网卡");
+    CopyW(info->audio, HWCORE_TXT, L"未检测到声卡");
+    Warn(info, L"macOS 后端目前只覆盖 机型/系统/CPU/内存（sysctl）；GPU/磁盘/显示器需要 IOKit，未实现");
+}
+
+#endif
+
+/* ---------------- 传感器（POSIX：只读 sysfs，不做采集） ---------------- */
+static int NthBlockDev(int index, char *name, int cch)
+{
+#if defined(__linux__)
+    DIR *d = opendir("/sys/block");
+    struct dirent *e;
+    int n = 0;
+    if (!d) return 0;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        if (!strncmp(e->d_name, "loop", 4) || !strncmp(e->d_name, "ram", 3) ||
+            !strncmp(e->d_name, "dm-", 3)   || !strncmp(e->d_name, "md", 2)) continue;
+        if (n == index) { snprintf(name, cch, "%s", e->d_name); closedir(d); return 1; }
+        n++;
+    }
+    closedir(d);
+#else
+    (void)index; (void)name; (void)cch;
+#endif
+    return 0;
+}
+
+static int DiskTempByHwmon(const char *dev, double *celsius)
+{
+#if defined(__linux__)
+    char hb[320], tp[380], v[32];
+    const char *roots[2];
+    int k;
+    roots[0] = "/sys/block/%s/device/hwmon";
+    roots[1] = "/sys/block/%s/device/../hwmon";
+    for (k = 0; k < 2; k++) {
+        DIR *hd;
+        struct dirent *he;
+        snprintf(hb, sizeof(hb), roots[k], dev);
+        hd = opendir(hb);
+        if (!hd) continue;
+        while ((he = readdir(hd))) {
+            long mv;
+            if (strncmp(he->d_name, "hwmon", 5)) continue;
+            snprintf(tp, sizeof(tp), "%s/%s/temp1_input", hb, he->d_name);
+            if (ReadLineFile(tp, v, sizeof(v)) <= 0) continue;
+            mv = strtol(v, NULL, 10);
+            if (mv > 1000 && mv < 150000) { *celsius = mv / 1000.0; closedir(hd); return 1; }
+        }
+        closedir(hd);
+    }
+#else
+    (void)dev; (void)celsius;
+#endif
+    return 0;
+}
+
+/* Linux 的真实核心温度：/dev/cpu/0/msr（需 root + modprobe msr），与 Windows 的
+ * WinRing0 读 MSR 0x19C/0x1A2 完全同源；没有权限就退回 /sys/class/thermal。 */
+static int LxReadMsr(int cpu, unsigned long long msr, unsigned long long *val)
+{
+#if defined(__linux__)
+    char path[64];
+    int fd;
+    snprintf(path, sizeof(path), "/dev/cpu/%d/msr", cpu);
+    fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    if (pread(fd, val, sizeof(*val), (off_t)msr) != (ssize_t)sizeof(*val)) {
+        close(fd);
+        return 0;
+    }
+    close(fd);
+    return 1;
+#else
+    (void)cpu; (void)msr; (void)val;
+    return 0;
+#endif
+}
+
+int WINAPI HWCORE_GetCpuTemp(double *celsius)
+{
+#if defined(__linux__)
+    DIR *d;
+    struct dirent *e;
+    double best = -1.0;
+    unsigned long long v;
+    if (!celsius) return -2;
+
+    if (LxReadMsr(0, 0x1A2, &v)) {                 /* TjMax */
+        unsigned tjmax = (unsigned)((v >> 16) & 0xFF);
+        if (tjmax >= 60 && tjmax <= 130 && LxReadMsr(0, 0x19C, &v)) {
+            unsigned valid = (unsigned)((v >> 31) & 1);
+            unsigned off = (unsigned)((v >> 16) & 0x7F);
+            if (valid && off > 0 && off <= 110) {
+                *celsius = (double)((long)tjmax - (long)off);
+                return 0;
+            }
+        }
+    }
+
+    d = opendir("/sys/class/thermal");
+    if (!d) return -1;
+    while ((e = readdir(d))) {
+        char tp[320], ty[64] = { 0 }, v[32];
+        long mv;
+        if (strncmp(e->d_name, "thermal_zone", 12)) continue;
+        snprintf(tp, sizeof(tp), "/sys/class/thermal/%s/temp", e->d_name);
+        if (ReadLineFile(tp, v, sizeof(v)) <= 0) continue;
+        mv = strtol(v, NULL, 10);
+        if (mv <= 0) continue;
+        snprintf(tp, sizeof(tp), "/sys/class/thermal/%s/type", e->d_name);
+        ReadLineFile(tp, ty, sizeof(ty));
+        if (!strncmp(ty, "x86_pkg_temp", 12) || !strncmp(ty, "cpu", 3)) {
+            best = mv / 1000.0;
+            break;
+        }
+        if (mv / 1000.0 > best) best = mv / 1000.0;
+    }
+    closedir(d);
+    if (best < 0) return -1;
+    *celsius = best;
+    return 0;
+#else
+    (void)celsius;
+    return -1;
+#endif
+}
+
+int WINAPI HWCORE_GetGpuCount(int *count)
+{
+#if defined(__linux__)
+    DIR *d;
+    struct dirent *e;
+    int n = 0;
+    if (!count) return -2;
+    d = opendir("/sys/class/drm");
+    if (!d) return -1;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, "card", 4)) continue;
+        if (strchr(e->d_name, '-')) continue;
+        n++;
+    }
+    closedir(d);
+    if (n <= 0) return -1;
+    *count = n;
+    return 0;
+#else
+    (void)count;
+    return -1;
+#endif
+}
+
+int WINAPI HWCORE_GetGpuTemp(int index, double *celsius)
+{
+#if defined(__linux__)
+    char base[320];
+    DIR *hd;
+    struct dirent *he;
+    if (!celsius || index < 0) return -2;
+    snprintf(base, sizeof(base), "/sys/class/drm/card%d/device/hwmon", index);
+    hd = opendir(base);
+    if (!hd) return -1;
+    while ((he = readdir(hd))) {
+        char tp[420], v[32];
+        long mv;
+        if (strncmp(he->d_name, "hwmon", 5)) continue;
+        snprintf(tp, sizeof(tp), "%s/%s/temp1_input", base, he->d_name);
+        if (ReadLineFile(tp, v, sizeof(v)) <= 0) continue;
+        mv = strtol(v, NULL, 10);
+        if (mv > 1000 && mv < 150000) { *celsius = mv / 1000.0; closedir(hd); return 0; }
+    }
+    closedir(hd);
+    return -1;
+#else
+    (void)index; (void)celsius;
+    return -1;
+#endif
+}
+
+int WINAPI HWCORE_GetGpuLoad(int index, int *percent)
+{
+#if defined(__linux__)
+    char tp[360], v[32];
+    if (!percent || index < 0) return -2;
+    snprintf(tp, sizeof(tp), "/sys/class/drm/card%d/device/gpu_busy_percent", index);
+    if (ReadLineFile(tp, v, sizeof(v)) <= 0) return -1;
+    *percent = (int)strtol(v, NULL, 10);
+    return 0;
+#else
+    (void)index; (void)percent;
+    return -1;
+#endif
+}
+
+int WINAPI HWCORE_GetDiskCount(int *count)
+{
+#if defined(__linux__)
+    DIR *d;
+    struct dirent *e;
+    int n = 0;
+    if (!count) return -2;
+    d = opendir("/sys/block");
+    if (!d) return -1;
+    while ((e = readdir(d))) {
+        char model[128] = { 0 }, path[320];
+        if (e->d_name[0] == '.') continue;
+        if (!strncmp(e->d_name, "loop", 4) || !strncmp(e->d_name, "ram", 3) ||
+            !strncmp(e->d_name, "dm-", 3)   || !strncmp(e->d_name, "md", 2)) continue;
+        snprintf(path, sizeof(path), "/sys/block/%s/device/model", e->d_name);
+        ReadLineFile(path, model, sizeof(model));
+        if (model[0]) n++;
+    }
+    closedir(d);
+    if (n <= 0) return -1;
+    *count = n;
+    return 0;
+#else
+    (void)count;
+    return -1;
+#endif
+}
+
+int WINAPI HWCORE_GetDiskTemp(int index, double *celsius)
+{
+#if defined(__linux__)
+    char dev[64];
+    if (!celsius || index < 0) return -2;
+    if (!NthBlockDev(index, dev, sizeof(dev))) return -1;
+    if (!DiskTempByHwmon(dev, celsius)) return -1;
+    return 0;
+#else
+    (void)index; (void)celsius;
+    return -1;
+#endif
+}
+
+int WINAPI HWCORE_GetDiskHealth(int index, int *healthPct, int *powerOnHours)
+{
+    (void)index; (void)healthPct; (void)powerOnHours;
+    return -1;
+}
+
+int WINAPI HWCORE_GetFanSpeed(int index, int *rpm)
+{
+#if defined(__linux__)
+    DIR *d;
+    struct dirent *e;
+    int n = 0;
+    if (!rpm || index < 0) return -2;
+    d = opendir("/sys/class/hwmon");
+    if (!d) return -1;
+    while ((e = readdir(d))) {
+        char tp[320], v[32];
+        if (strncmp(e->d_name, "hwmon", 5)) continue;
+        snprintf(tp, sizeof(tp), "/sys/class/hwmon/%s/fan1_input", e->d_name);
+        if (ReadLineFile(tp, v, sizeof(v)) <= 0) continue;
+        if (n == index) { *rpm = (int)strtol(v, NULL, 10); closedir(d); return 0; }
+        n++;
+    }
+    closedir(d);
+#else
+    (void)index; (void)rpm;
+#endif
+    return -1;
+}
+
+int WINAPI HWCORE_CollectInfo(HWCORE_INFO *info)
+{
+    if (!info) return -1;
+    ResetInfo(info);
+    info->flags |= HWCORE_F_POSIX;
+
+#if defined(__linux__)
+    FillDmi(info);
+    FillMisc(info);
+    FillCpu(info);
+    FillMem(info);
+    FillGpu(info);
+    FillDisk(info);
+    FillNet(info);
+    FillAudio(info);
+    FillMonitor(info);
+#elif defined(__APPLE__)
+    FillMac(info);
+#endif
+    return 0;
+}
+
+DWORD WINAPI HWCORE_GetVersion(void) { return HWCORE_VERSION; }
+
+const wchar_t * WINAPI HWCORE_GetVersionString(void)
+{
+    return L"hwcore 4.0 (2026-11-29) / POSIX backend (Linux sysfs, macOS sysctl)";
+}
+
+#endif /* !_WIN32 */

@@ -1,0 +1,23 @@
+# 构建产物（各模块 src/build/ 是 CMake / 脚本的输出，体积大且可再生）
+**/src/build/
+**/*.o
+**/*.obj
+**/*.a
+**/*.lib
+**/*.so
+**/*.dll
+**/*.exe
+**/*.pdb
+**/*.ilk
+**/*.exp
+
+# Leno 编译缓存
+**/.lenocache/
+**/*.lenocache
+
+# 编辑器 / 系统杂物
+.DS_Store
+Thumbs.db
+*.user
+.vs/
+.vscode/
