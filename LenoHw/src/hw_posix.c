@@ -939,6 +939,18 @@ int WINAPI HWCORE_CollectInfo(HWCORE_INFO *info)
 
 DWORD WINAPI HWCORE_GetVersion(void) { return HWCORE_VERSION; }
 
+/* ★ 2026-11-29：平台编号（0=Windows 1=Linux 2=macOS 3=其它） */
+int WINAPI HWCORE_GetPlatform(void)
+{
+#if defined(__linux__)
+    return 1;
+#elif defined(__APPLE__)
+    return 2;
+#else
+    return 3;
+#endif
+}
+
 /* ============================================================================
  * ★ 2026-11-29：**Linux 上的 SIO 等价物** —— /sys/class/hwmon（lm-sensors 那套）
  * ----------------------------------------------------------------------------

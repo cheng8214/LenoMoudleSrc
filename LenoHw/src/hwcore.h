@@ -199,6 +199,9 @@ HWAPI int WINAPI HWCORE_GetSioModelId(void);
 
 /* ================= 三、版本 ================= */
 HWAPI DWORD WINAPI HWCORE_GetVersion(void);
+/* ★ 2026-11-29：平台编号（0=Windows 1=Linux 2=macOS 3=其它）
+ *   用途：界面要按平台给不同的"不可用"说明（Windows 是驱动/Super-IO，Linux 是 hwmon）✓ */
+HWAPI int WINAPI HWCORE_GetPlatform(void);
 /* CPU 详情（品牌/基频/核心线程/缓存/TjMax/倍频/每核温度/封装功耗）输出 UTF-8 JSON。
  * 返回写入字节数；cch 不足返回 -need；参数非法 -2。
  * 优先走 WinRing0 的 MSR，无驱动时输出 CPUID/注册表可得部分（source=cpuid-only）。 */

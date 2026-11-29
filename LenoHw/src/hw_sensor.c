@@ -276,6 +276,12 @@ int WINAPI HWCORE_GetMemLoad(int *percent)
     return HwDevMemLoad(percent);
 }
 
+/* ★ 2026-11-29：平台编号（0=Windows 1=Linux 2=macOS 3=其它） */
+int WINAPI HWCORE_GetPlatform(void)
+{
+    return 0;
+}
+
 /* ★ 2026-11-29：电池 */
 int WINAPI HWCORE_GetBattery(int *percent, int *onAc)
 {
