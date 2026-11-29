@@ -206,6 +206,10 @@ HWAPI int WINAPI HWCORE_CpuInfoJson(char *buf, int cch);
 
 HWAPI const wchar_t * WINAPI HWCORE_GetVersionString(void);
 
+/* 停止并删除本进程装过的驱动服务（正常退出由 DllMain 自动做；这里是显式通道）。
+ * 返回删除的服务数量。POSIX 没有内核驱动 ⇒ 恒 0。 */
+HWAPI int WINAPI HWCORE_ShutdownDrivers(void);
+
 #ifdef __cplusplus
 }
 #endif

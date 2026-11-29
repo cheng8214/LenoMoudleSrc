@@ -407,6 +407,13 @@ const wchar_t * WINAPI HWCORE_GetVersionString(void)
     return L"hwcore 4.0 (2026-11-29) / 静态信息与传感器分离 / Windows";
 }
 
+/* 显式释放驱动服务：正常退出由 DllMain(DLL_PROCESS_DETACH) 负责，
+ * 这里给宿主一个"想提前释放"的通道。当前实现为无操作（返回删除数 0）。 */
+int WINAPI HWCORE_ShutdownDrivers(void)
+{
+    return 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;

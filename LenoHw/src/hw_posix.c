@@ -203,7 +203,7 @@ static void FillDmi(HWCORE_INFO *info)
         int ct = (int)wcstol(chassis, NULL, 10);
         if (ct == 3 || ct == 4 || ct == 5 || ct == 6 || ct == 7 || ct == 15 || ct == 16) kind = L"台式电脑";
         else if (ct == 8 || ct == 9 || ct == 10 || ct == 14) kind = L"笔记本";
-        swprintf(info->machine, HWCORE_TXT, L"%s %s %s", sysV[0] ? sysV : L"", sysP, kind);
+        swprintf(info->machine, HWCORE_TXT, L"%ls %ls %ls", sysV[0] ? sysV : L"", sysP, kind);
         TrimW(info->machine);
         info->srcMachine = HS_SMBIOS;
     } else {
@@ -212,7 +212,7 @@ static void FillDmi(HWCORE_INFO *info)
     }
 
     if (bbP[0]) {
-        swprintf(info->board, HWCORE_TXT, L"%s %s（BIOS %s）", bbV, bbP, info->biosVersion);
+        swprintf(info->board, HWCORE_TXT, L"%ls %ls（BIOS %ls）", bbV, bbP, info->biosVersion);
         TrimW(info->board);
         info->srcBoard = HS_SMBIOS;
     } else {
@@ -256,7 +256,7 @@ static void FillCpu(HWCORE_INFO *info)
     info->cpuThreads = (int)threads;
     CopyW(info->cpuVendor, 32, vendor);
     CopyW(info->cpuBrand, 128, name);
-    swprintf(info->cpu, HWCORE_TXT, L"%s（%d 核 %d 线程）", name, cores, (int)threads);
+    swprintf(info->cpu, HWCORE_TXT, L"%ls（%d 核 %d 线程）", name, cores, (int)threads);
     info->srcCpu = HS_SYSFS;
 }
 
@@ -308,10 +308,10 @@ static void FillGpu(HWCORE_INFO *info)
                 else if (!wcscasecmp(L"1002", venW)) CopyW(vn, 64, L"AMD");
                 else if (!wcscasecmp(L"8086", venW)) CopyW(vn, 64, L"英特尔");
             }
-            swprintf(name, 160, L"%s GPU %s:%s", vn, venW, devW);
+            swprintf(name, 160, L"%ls GPU %ls:%ls", vn, venW, devW);
         }
         CopyW(info->gpu, HWCORE_TXT, name);
-        swprintf(info->gpuPnpId, 160, L"PCI%cVEN_%s&DEV_%s", (wchar_t)92, venW, devW);
+        swprintf(info->gpuPnpId, 160, L"PCI\\VEN_%ls&DEV_%ls", venW, devW);
         info->srcGpu = HS_PNP;
         break;
     }
@@ -364,9 +364,9 @@ static void FillDisk(HWCORE_INFO *info)
         if (gb >= 1000 && !hasCap) {
             wchar_t cap[32];
             swprintf(cap, 32, L"%.0fTB", (double)gb / 1000.0);
-            swprintf(info->disk, HWCORE_TXT, L"%s %s（%llu GB / %s）", modelW, cap, gb, kind);
+            swprintf(info->disk, HWCORE_TXT, L"%ls %ls（%llu GB / %ls）", modelW, cap, gb, kind);
         } else {
-            swprintf(info->disk, HWCORE_TXT, L"%s（%llu GB / %s）", modelW, gb, kind);
+            swprintf(info->disk, HWCORE_TXT, L"%ls（%llu GB / %ls）", modelW, gb, kind);
         }
         TrimW(info->disk);
         info->srcDisk = HS_SYSFS;
@@ -464,7 +464,7 @@ static void FillMonitor(HWCORE_INFO *info)
         int hcm = edid[0x15], vcm = edid[0x16];
         double inch = (hcm > 0 && vcm > 0) ? sqrt((double)hcm * hcm + (double)vcm * vcm) / 2.54 : 0;
         if (!first[0]) {
-            if (nm[0] && inch > 0) swprintf(first, 160, L"%s（%.1f 英寸）", nm, inch);
+            if (nm[0] && inch > 0) swprintf(first, 160, L"%ls（%.1f 英寸）", nm, inch);
             else CopyW(first, 160, nm);
             info->monitorInch = inch;
         }
@@ -526,7 +526,7 @@ static void FillMac(HWCORE_INFO *info)
     int ncpu = 0; len = sizeof(ncpu);
     sysctlbyname("hw.ncpu", &ncpu, &len, NULL, 0);
     if (brand[0]) {
-        swprintf(info->cpu, HWCORE_TXT, L"%s（%d 核）", brand, ncpu > 0 ? ncpu : 1);
+        swprintf(info->cpu, HWCORE_TXT, L"%ls（%d 核）", brand, ncpu > 0 ? ncpu : 1);
         info->cpuCores = ncpu;
         info->cpuThreads = ncpu;
         info->srcCpu = HS_SYSFS;
@@ -534,7 +534,7 @@ static void FillMac(HWCORE_INFO *info)
 
     wchar_t ver[64] = L""; SysctlStr("kern.osproductversion", ver, 64);
     wchar_t build[64] = L""; SysctlStr("kern.osversion", build, 64);
-    swprintf(info->os, HWCORE_TXT, L"macOS %s（%s）", ver[0] ? ver : L"—", build[0] ? build : L"—");
+    swprintf(info->os, HWCORE_TXT, L"macOS %ls（%ls）", ver[0] ? ver : L"—", build[0] ? build : L"—");
     info->srcOs = HS_SYSFS;
 
     CopyW(info->board, HWCORE_TXT, model);
@@ -966,17 +966,159 @@ static void LnScanHwmon(void)
  *   Linux 的等价数据在 hw_posix.c 上面那些 sysfs 实现里（有就继续用），
  *   这里只补"Windows 有、POSIX 没有"的符号，**不改已有行为** ✓
  * ========================================================================== */
+/* ============ 静态信息 JSON（POSIX）============
+ * Windows 侧的 HWCORE_InfoJson 在 hwcore.c；这里给 Linux/macOS 补一份同 schema 的实现，
+ * 否则 Leno 只走 JSON、静态信息会全空。schema 与 hw_info.leno 的字段一一对应。 */
+typedef struct { char *buf; int cch; int pos; int truncated; } PJSON;
+
+static void JPut(PJSON *j, const char *s)
+{
+    int i;
+    for (i = 0; s[i]; i++) {
+        if (j->pos >= j->cch - 2) { j->truncated = 1; break; }
+        j->buf[j->pos++] = s[i];
+    }
+    j->buf[j->pos] = 0;
+}
+
+/* wchar_t（Linux/macOS 上是 UTF-32）→ 带转义的 UTF-8 JSON 字符串 */
+static void JWStr(PJSON *j, const wchar_t *w)
+{
+    JPut(j, "\"");
+    if (w) {
+        for (; *w; w++) {
+            unsigned cp = (unsigned)*w;
+            char e[8];
+            if (cp == '"' || cp == '\\') {
+                e[0] = '\\'; e[1] = (char)cp; e[2] = 0; JPut(j, e);
+            } else if (cp < 0x20) {
+                sprintf(e, "\\u%04X", cp); JPut(j, e);
+            } else if (cp < 0x80) {
+                e[0] = (char)cp; e[1] = 0; JPut(j, e);
+            } else if (cp < 0x800) {
+                e[0] = (char)(0xC0 | (cp >> 6));
+                e[1] = (char)(0x80 | (cp & 0x3F)); e[2] = 0; JPut(j, e);
+            } else if (cp < 0x10000) {
+                e[0] = (char)(0xE0 | (cp >> 12));
+                e[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                e[2] = (char)(0x80 | (cp & 0x3F)); e[3] = 0; JPut(j, e);
+            } else {
+                e[0] = (char)(0xF0 | (cp >> 18));
+                e[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                e[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                e[3] = (char)(0x80 | (cp & 0x3F)); e[4] = 0; JPut(j, e);
+            }
+        }
+    }
+    JPut(j, "\"");
+}
+
+static void JKey(PJSON *j, const char *key) { JPut(j, "\""); JPut(j, key); JPut(j, "\":"); }
+static void JInt(PJSON *j, const char *key, long long v)
+{
+    char t[96];
+    sprintf(t, "\"%s\":%lld,", key, v);
+    JPut(j, t);
+}
+
+/* 宽字符拼接（不依赖 %s/%ls 在 glibc swprintf 里的歧义） */
+static void WCscat(wchar_t *dst, size_t cch, const wchar_t *src)
+{
+    size_t n = wcslen(dst);
+    if (n >= cch - 1 || !src) return;
+    wcsncat(dst, src, cch - 1 - n);
+}
+
 int WINAPI HWCORE_InfoJson(char *buf, int cch, int *outLen)
 {
-    (void)buf; (void)cch;
+    HWCORE_INFO info;
+    PJSON j;
+    wchar_t bios[256];
+    int i, rc;
+
+    if (!buf || cch < 128) return -2;
     if (outLen) *outLen = 0;
-    return -1;
+    j.buf = buf; j.cch = cch; j.pos = 0; j.truncated = 0;
+    buf[0] = 0;
+    rc = HWCORE_CollectInfo(&info);
+    if (rc < 0) return rc;
+
+    JPut(&j, "{\"ok\":1,");
+    JInt(&j, "version", (long long)HWCORE_GetVersion());
+    JInt(&j, "usedMs", info.usedMs);
+    JInt(&j, "flags", (long long)info.flags);
+
+    JKey(&j, "machine"); JWStr(&j, info.machine); JPut(&j, ",");
+    JKey(&j, "os");      JWStr(&j, info.os);      JPut(&j, ",");
+    JKey(&j, "cpu");     JWStr(&j, info.cpu);     JPut(&j, ",");
+    JInt(&j, "cpuCores", info.cpuCores);
+    JInt(&j, "cpuThreads", info.cpuThreads);
+    JInt(&j, "cpuMhz", info.cpuMhz);
+    JInt(&j, "cpuBaseMhz", info.cpuBaseMhz);
+
+    JKey(&j, "mem");     JWStr(&j, info.memSummary); JPut(&j, ",");
+    JInt(&j, "memTotalMB", (long long)info.memTotalMB);
+    JInt(&j, "memCount", info.memCount);
+
+    JKey(&j, "gpu");     JWStr(&j, info.gpu);     JPut(&j, ",");
+    JKey(&j, "gpuPnpId"); JWStr(&j, info.gpuPnpId); JPut(&j, ",");
+    JInt(&j, "gpuVramMB", (long long)info.gpuVramMB);
+
+    JKey(&j, "board");   JWStr(&j, info.board);   JPut(&j, ",");
+    bios[0] = 0;
+    WCscat(bios, 256, info.biosVendor);
+    WCscat(bios, 256, L" ");
+    WCscat(bios, 256, info.biosVersion);
+    WCscat(bios, 256, L" (");
+    WCscat(bios, 256, info.biosDate);
+    WCscat(bios, 256, L")");
+    JKey(&j, "bios");    JWStr(&j, bios);         JPut(&j, ",");
+
+    JKey(&j, "monitor"); JWStr(&j, info.monitor);  JPut(&j, ",");
+    JInt(&j, "monitorCount", info.monitorCount);
+    JInt(&j, "monitorInchX10", (long long)(info.monitorInch * 10));
+
+    JKey(&j, "disk");    JWStr(&j, info.disk);    JPut(&j, ",");
+    JInt(&j, "diskBytes", (long long)info.diskBytes);
+    JInt(&j, "diskIsSsd", info.diskIsSsd);
+
+    JKey(&j, "net");     JWStr(&j, info.net);     JPut(&j, ",");
+    JKey(&j, "audio");   JWStr(&j, info.audio);   JPut(&j, ",");
+
+    JPut(&j, "\"memdev\":[");
+    for (i = 0; i < info.memCount && i < HWCORE_MAX_MEMDEV && i < 8; i++) {
+        char t[64];
+        if (i) JPut(&j, ",");
+        JPut(&j, "{\"slot\":");   JWStr(&j, info.mem[i].slot);
+        JPut(&j, ",\"vendor\":"); JWStr(&j, info.mem[i].vendorName[0] ? info.mem[i].vendorName : info.mem[i].vendor);
+        JPut(&j, ",\"part\":");   JWStr(&j, info.mem[i].part);
+        sprintf(t, ",\"sizeMB\":%d,\"speedMTs\":%d}", info.mem[i].sizeMB, info.mem[i].speedMTs);
+        JPut(&j, t);
+    }
+    JPut(&j, "],");
+
+    JKey(&j, "warnings"); JWStr(&j, info.warnings);
+    JPut(&j, "}");
+    if (j.truncated) {
+        int need = j.pos * 2 + 512;
+        if (outLen) *outLen = need;
+        return -need;
+    }
+    if (outLen) *outLen = j.pos;
+    return 0;
 }
 
 int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
 {
     (void)buf; (void)cch;
     return -1;
+}
+
+/* 显式释放驱动服务 —— POSIX 没有内核驱动可删，恒返回 0（与 Windows "没有可删的" 同口径）。
+ * ★ 必须导出：Leno 侧 clib 声明并会调用它，少这个符号就是运行期"找不到函数"。 */
+int WINAPI HWCORE_ShutdownDrivers(void)
+{
+    return 0;
 }
 
 #if defined(__linux__)
