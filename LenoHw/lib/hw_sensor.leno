@@ -74,6 +74,7 @@ export func sioModelId(): int { return nat.sio_model_id() }
 // ★ 2026-11-29：电压通道（EC 家族 0 路；读失败 -1）
 export func voltCount(): int { return nat.sio_volt_count() }
 export func volt(int index): float { return nat.sio_volt(index) }
+export func voltNameId(int index): int { return nat.sio_volt_name_id(index) }
 
 // 第一路有数的机箱风扇（通常 CPU_FAN）：0 = 全都 0（未接），-1 = 通道不可用
 export func firstFanSpeed(): int {

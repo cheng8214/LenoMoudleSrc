@@ -303,6 +303,12 @@ int WINAPI HWCORE_GetSioVolt(int index, double *volts)
     return HwSioVolt(index, volts);
 }
 
+/* ★ 2026-11-29：电压通道名编号（见 hwcore.h） */
+int WINAPI HWCORE_GetSioVoltNameId(int index)
+{
+    return HwSioVoltNameId(index);
+}
+
 int WINAPI HWCORE_GetSioFanCount(int *count)
 {
     int n;

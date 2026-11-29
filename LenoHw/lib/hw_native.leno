@@ -28,6 +28,8 @@ clib hwcore {
     // ★ 2026-11-29：SIO 电压（每家寄存器/增益照 LHM；EC 家族暂不支持 ⇒ count 0）
     i32 HWCORE_GetSioVoltCount(Ptr count)
     i32 HWCORE_GetSioVolt(i32 index, Ptr volts)
+    // ★ 2026-11-29：电压通道名编号（EC 家族 1..14；其它厂商 0）
+    i32 HWCORE_GetSioVoltNameId(i32 index)
     i32 HWCORE_GetSioFanCount(Ptr count)
     i32 HWCORE_GetSioFanSpeed(i32 index, Ptr rpm)
     i32 HWCORE_GetSioInfo(Ptr chipId, Ptr revision, Ptr basePort)
@@ -276,6 +278,13 @@ export func sio_volt(int index): float {
     if (l.HWCORE_GetSioVolt(index, p) as int) == 0 { v = ffi.read_double(p, 0) }
     ffi.free(p)
     return v
+}
+
+// ★ 2026-11-29：电压通道名编号（EC 家族 1..14；其它厂商 0 = 无名字）
+export func sio_volt_name_id(int index): int {
+    var l = lib()
+    if l == null { return 0 }
+    return l.HWCORE_GetSioVoltNameId(index) as int
 }
 
 export func sio_fan_count(): int {

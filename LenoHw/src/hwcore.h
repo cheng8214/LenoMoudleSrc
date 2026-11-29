@@ -171,6 +171,8 @@ HWAPI int WINAPI HWCORE_GetBoardTemp(int index, double *celsius);
 /* ★ 2026-11-29：SIO 电压通道（各家寄存器/增益照 LHM；EC 家族暂不支持 ⇒ count = 0） */
 HWAPI int WINAPI HWCORE_GetSioVoltCount(int *count);
 HWAPI int WINAPI HWCORE_GetSioVolt(int index, double *volts);
+/* ★ 2026-11-29：电压通道名编号（EC 家族 1..14；其它厂商 0 = 无名字，界面显示 Vn） */
+HWAPI int WINAPI HWCORE_GetSioVoltNameId(int index);
 HWAPI int WINAPI HWCORE_GetSioFanCount(int *count);          /* 通常 16 */
 HWAPI int WINAPI HWCORE_GetSioFanSpeed(int index, int *rpm); /* 0 RPM = 未接/停转 */
 HWAPI int WINAPI HWCORE_GetSioInfo(int *chipId, int *revision, int *basePort);

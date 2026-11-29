@@ -776,6 +776,17 @@ int HwSioVoltCount(void)
     return g_voltN;
 }
 
+/* ★ 2026-11-29：电压通道名编号（EC 家族 1..14 对应 LHM 注释里的
+ *   +12V / +5V / VCore / SIO / DRAM / CPU IO / CPU SA / SIO / +3.3V / VTT / VREF / VSB / AVSB / VBAT；
+ *   其它厂商 LHM 没有权威名表 ⇒ 返回 0（界面只显示 Vn）✓ */
+int HwSioVoltNameId(int index)
+{
+    (void)SioInitOnce();
+    if (g_vendor != 0 || g_banked) return 0;
+    if (index < 0 || index >= g_voltN) return 0;
+    return index + 1;
+}
+
 int HwSioVolt(int index, double *volts)
 {
     unsigned char raw = 0;

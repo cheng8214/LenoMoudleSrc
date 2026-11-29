@@ -90,6 +90,8 @@ int  HwSioBoardTempCount(void);
 /* ★ 2026-11-29：电压通道（寄存器/增益照 LHM；EC 家族暂不支持 ⇒ 0） */
 int  HwSioVoltCount(void);
 int  HwSioVolt(int index, double *volts);
+/* ★ 2026-11-29：电压通道名编号（EC 家族 1..14；其它厂商 0 = 无名字） */
+int  HwSioVoltNameId(int index);
 /* 通道名编号（1..7 = PECI_0/CPUTIN/SYSTIN/AUXTIN0-3；0 = 未知），见 hw_sio.c */
 int  HwSioTempNameId(int index);
 /* 型号编号（M_* 枚举，0=未知）—— 界面显示型号名用（id/rev 已由模块判定过） */

@@ -83,6 +83,7 @@ export func sioModelId(): int { return sns.sioModelId() }
 // ★ 2026-11-29：电压通道
 export func voltCount(): int { return sns.voltCount() }
 export func volt(int index): float { return sns.volt(index) }
+export func voltNameId(int index): int { return sns.voltNameId(index) }
 
 // 一次取齐：{cpu, gpu, gpuLoad, disk, board, board2, fan, sioOk, chipId}
 export func snapshot(): Dict { return sns.snapshot() }
