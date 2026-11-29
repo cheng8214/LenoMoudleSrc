@@ -134,6 +134,18 @@ static unsigned long long HwCpuCacheKb(CPUC_CACHE *cs, int ncs, unsigned level, 
  * 输出 UTF-8 JSON。返回写入字节数；cch 不足返回 -need（绝对值 = 需要的字节数）；
  * 参数非法返回 -2。
  */
+/* ★ 2026-11-29：**读一条 MSR 的诊断导出**（给反汇编/对表用）：
+ *   HWiNFO 是 UPX 加壳的、静态反汇编没意义，于是改成"运行期对表"——
+ *   用它逐条读 MSR，跟 HWiNFO 界面上的值比对，就能确定它用的是哪条寄存器 ✓ */
+int WINAPI HWCORE_ReadMsr(int index, unsigned *lo, unsigned *hi)
+{
+    unsigned e = 0, d = 0;
+    if (!HwCpuRdMsr((unsigned)index, &e, &d)) return -1;
+    if (lo) *lo = e;
+    if (hi) *hi = d;
+    return 0;
+}
+
 int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
 {
     char brand[64] = { 0 };
