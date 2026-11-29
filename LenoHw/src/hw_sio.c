@@ -174,6 +174,25 @@ static int WbRead(unsigned char bank, unsigned char reg, unsigned char *out)
     return RwWrRd((unsigned short)(g_base + 0x05), reg, (unsigned short)(g_base + 0x06), out);
 }
 
+/* ★ 2026-11-29：Winbond 的"这一路其实是 PECI"标记（LHM W836XX.cs 的 _peciTemperature）：
+ *   W83667HG/HGB：0x49 的 bit2/bit6；W83627DHG/DHGP：0x49 的 bit0-2 / bit4-6
+ *   被标成 PECI 的那路读数是"PECI 源选择"而不是温度 ⇒ 必须判无效（否则显示荒唐值）✓ */
+static int g_wbPeci[WB_TEMP_COUNT];
+
+static void WbSetupPeci(int modelId)
+{
+    unsigned char v = 0;
+    g_wbPeci[0] = 0; g_wbPeci[1] = 0; g_wbPeci[2] = 0;
+    if (!WbRead(0, 0x49, &v)) return;
+    if (modelId == MI_W83667HG || modelId == MI_W83667HGB) {
+        g_wbPeci[0] = (v & 0x04) ? 1 : 0;
+        g_wbPeci[1] = (v & 0x40) ? 1 : 0;
+    } else if (modelId == MI_W83627DHG || modelId == MI_W83627DHGP) {
+        g_wbPeci[0] = (v & 0x07) ? 1 : 0;
+        g_wbPeci[1] = (v & 0x70) ? 1 : 0;
+    }
+}
+
 /* ============================================================================
  * Fintek F718xx（★ 2026-11-29 照 LibreHardwareMonitor F718XX.cs / LpcIO.cs 复刻）
  * ----------------------------------------------------------------------------
@@ -519,6 +538,7 @@ static int SioProbe(void)
                 g_model = WbIdentify(id, rev);
                 g_raw_id = id; g_raw_rev = rev; g_raw_port = g_idx;
                 RwWrRd(g_idx, 0xAA, g_dat, &v);
+                WbSetupPeci(g_model);
                 return 0;
             }
         }
@@ -848,12 +868,14 @@ int HwSioBoardTemp(int index, double *celsius)
         return 0;
     }
 
-    /* ★ 2026-11-29：Winbond —— (bank,reg) = (1,0x50) (2,0x50) (0,0x27) */
+    /* ★ 2026-11-29：Winbond —— (bank,reg) = (1,0x50) (2,0x50) (0,0x27)
+     *   被标成 PECI 源的那两路（见 WbSetupPeci）读数不是温度 ⇒ 直接判无效 ✓ */
     if (g_vendor == 2) {
         static const unsigned char kBank[WB_TEMP_COUNT] = { 1, 2, 0 };
         static const unsigned char kReg[WB_TEMP_COUNT]  = { 0x50, 0x50, 0x27 };
         unsigned char t = 0, h = 0;
         int val;
+        if (index < WB_TEMP_COUNT && g_wbPeci[index]) return -1;
         Lock();
         if (!WbRead(kBank[index], kReg[index], &t)) { Unlock(); return -1; }
         if (kBank[index] > 0 && !WbRead(kBank[index], (unsigned char)(kReg[index] + 1), &h)) { Unlock(); return -1; }
