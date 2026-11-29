@@ -63,6 +63,9 @@ export func gpuFanSpeed(int index): int { return sns.gpuFanSpeed(index) }
 export func diskCount(): int { return sns.diskCount() }
 export func diskTemp(int index): float { return sns.diskTemp(index) }
 export func diskHealth(int index): Dict { return sns.diskHealth(index) }
+// ★ 2026-11-29：CPU 总占用 / 内存占用（%）；读不到 -1
+export func cpuLoad(): int { return sns.cpuLoad() }
+export func memLoad(): int { return sns.memLoad() }
 
 export func boardTempCount(): int { return sns.boardTempCount() }
 export func boardTemp(int index): float { return sns.boardTemp(index) }

@@ -82,6 +82,9 @@ int  HwDevDiskTemp(int index, double *celsius);
 int  HwDevDiskHealth(int index, int *healthPct, int *powerOnHours);
 /* ★ 2026-11-29：NVMe 累计写入量（GB）；非 NVMe / 读不到返回 -1 */
 int  HwDevDiskWrittenGb(int index, double *gb);
+/* ★ 2026-11-29：CPU 总占用 / 内存占用（百分比；读不到 -1） */
+int  HwDevCpuLoad(int *percent);
+int  HwDevMemLoad(int *percent);
 int  HwDevGpuCount(void);
 int  HwDevGpuTemp(int index, double *celsius);
 int  HwDevGpuLoad(int index, int *percent);

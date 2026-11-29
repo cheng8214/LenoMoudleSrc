@@ -87,8 +87,55 @@ static BOOL QueryNvmeSmart(HANDLE h, int *tempC, int *healthPct, int *poh)
     return TRUE;
 }
 
-/* ★ 2026-11-29：NVMe **累计写入量**（GB）—— SMART log 偏移 0x90 起 16 字节小端，
- *   单位是 512,000 字节（NVMe 规范：Data Units Written，1 unit = 1000 × 512B）✓ */
+/* ★ 2026-11-29：**CPU 总占用 / 内存占用**（LHM 的 CPU.Load / 内存百分比同口径）
+ *   · CPU：PDH `\Processor(_Total)\% Processor Time`（0-100，需两次采样，200ms 一次）
+ *   · 内存：GlobalMemoryStatusEx 的 dwMemoryLoad（瞬时值，不用采样）✓ */
+int HwDevCpuLoad(int *percent)
+{
+    static PDH_HQUERY q = NULL;
+    static PDH_HCOUNTER c = NULL;
+    static int state = 0;
+    static ULONGLONG last = 0;
+    PDH_FMT_COUNTERVALUE v;
+    ULONGLONG now;
+
+    if (!percent) return -2;
+    if (state == 0) {
+        if (PdhOpenQueryW(NULL, 0, &q) != ERROR_SUCCESS) { state = -1; return -1; }
+        if (PdhAddEnglishCounterW(q, L"\\Processor(_Total)\\% Processor Time", 0, &c) != ERROR_SUCCESS) {
+            PdhCloseQuery(q); q = NULL; c = NULL; state = -1;
+            return -1;
+        }
+        PdhCollectQueryData(q);
+        last = GetTickCount64();
+        state = 1;
+        *percent = 0;
+        return 0;
+    }
+    if (state < 0) return -1;
+    now = GetTickCount64();
+    if (now - last < 200) { return -1; }        /* 采太快没意义（调用方按"读不到"处理） */
+    last = now;
+    if (PdhCollectQueryData(q) != ERROR_SUCCESS) return -1;
+    if (PdhGetFormattedCounterValue(c, PDH_FMT_DOUBLE, NULL, &v) != ERROR_SUCCESS) return -1;
+    if (v.CStatus != ERROR_SUCCESS) return -1;
+    if (v.doubleValue < 0.0) v.doubleValue = 0.0;
+    if (v.doubleValue > 100.0) v.doubleValue = 100.0;
+    *percent = (int)(v.doubleValue + 0.5);
+    return 0;
+}
+
+int HwDevMemLoad(int *percent)
+{
+    MEMORYSTATUSEX ms;
+    if (!percent) return -2;
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return -1;
+    *percent = (int)ms.dwMemoryLoad;
+    return 0;
+}
+
+/* NVMe 累计写入量（GB）—— SMART log 偏移 0x90 起 16 字节小端，1 unit = 512,000 字节 ✓ */
 static HANDLE OpenDrive(int index);
 
 int HwDevDiskWrittenGb(int index, double *gb)

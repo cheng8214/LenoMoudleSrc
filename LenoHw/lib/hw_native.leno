@@ -24,6 +24,9 @@ clib hwcore {
     i32 HWCORE_GetDiskHealth(i32 index, Ptr healthPct, Ptr powerOnHours)
     // ★ 2026-11-29：NVMe 累计写入量（GB）；非 NVMe 返回 -1
     i32 HWCORE_GetDiskWrittenGb(i32 index, Ptr gb)
+    // ★ 2026-11-29：CPU 总占用 / 内存占用（%；读不到 -1）
+    i32 HWCORE_GetCpuLoad(Ptr percent)
+    i32 HWCORE_GetMemLoad(Ptr percent)
     i32 HWCORE_GetFanSpeed(i32 index, Ptr rpm)
     i32 HWCORE_GetBoardTempCount(Ptr count)
     i32 HWCORE_GetBoardTemp(i32 index, Ptr celsius)
@@ -234,6 +237,28 @@ export func disk_health(int index): Dict {
         ffi.free(w)
     }
     return d
+}
+
+// ★ 2026-11-29：CPU 总占用（%）；读不到 -1（PDH 需要两次采样，200ms 内的调用返回 -1）
+export func cpu_load(): int {
+    var l = lib()
+    if l == null { return -1 }
+    Ptr p = ffi.malloc(4)
+    int v = -1
+    if (l.HWCORE_GetCpuLoad(p) as int) == 0 { v = ffi.read_int(p, 0) }
+    ffi.free(p)
+    return v
+}
+
+// ★ 2026-11-29：内存占用（%）；读不到 -1（GlobalMemoryStatusEx，瞬时值）
+export func mem_load(): int {
+    var l = lib()
+    if l == null { return -1 }
+    Ptr p = ffi.malloc(4)
+    int v = -1
+    if (l.HWCORE_GetMemLoad(p) as int) == 0 { v = ffi.read_int(p, 0) }
+    ffi.free(p)
+    return v
 }
 
 // 显卡风扇转速（NVAPI tach）；桌面风扇请用 sio_fan_speed

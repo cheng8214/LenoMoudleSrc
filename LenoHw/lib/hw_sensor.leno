@@ -33,6 +33,10 @@ export func diskTemp(int index): float { return nat.disk_temp(index) }
 // {ok, health, hours}
 export func diskHealth(int index): Dict { return nat.disk_health(index) }
 
+// ★ 2026-11-29：CPU 总占用 / 内存占用（%）；读不到 -1
+export func cpuLoad(): int { return nat.cpu_load() }
+export func memLoad(): int { return nat.mem_load() }
+
 // ---------- 主板（SIO/EC：Nuvoton NCT6683D/6686D/6687D） ----------
 export func boardTempCount(): int { return nat.board_temp_count() }
 export func boardTemp(int index): float { return nat.board_temp(index) }

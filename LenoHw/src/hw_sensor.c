@@ -265,6 +265,17 @@ int WINAPI HWCORE_GetDiskWrittenGb(int index, double *gb)
     return HwDevDiskWrittenGb(index, gb);
 }
 
+/* ★ 2026-11-29：CPU 总占用 / 内存占用 */
+int WINAPI HWCORE_GetCpuLoad(int *percent)
+{
+    return HwDevCpuLoad(percent);
+}
+
+int WINAPI HWCORE_GetMemLoad(int *percent)
+{
+    return HwDevMemLoad(percent);
+}
+
 /* 显卡风扇转速：桌面平台的主板风扇走 SIO/EC（见下方 HWCORE_GetSioFanSpeed），
  * 这里只负责显卡自带风扇（NVAPI tach），不支持时明确返回 -1，不给假数据。 */
 int WINAPI HWCORE_GetFanSpeed(int index, int *rpm)
