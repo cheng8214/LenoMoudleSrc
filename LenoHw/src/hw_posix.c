@@ -105,11 +105,41 @@ static void ReadText(const char *path, wchar_t *out, int cch)
     }
 }
 
+/* 读整文件（多行，如 sysfs 的 uevent）—— 只去掉末尾换行，不截断到首行。
+ * ★ 2026-11-30：GPU/网卡的 PCI_ID 在 uevent 的第 3 行，用 ReadLineFile 只会拿到首行，
+ *   于是永远匹配不到 PCI_ID（显卡显示"未检测到"、网卡退化成接口名）。 */
+static int ReadFileAll(const char *path, char *buf, int cch)
+{
+    FILE *f = fopen(path, "rb");
+    size_t n;
+    if (!f) return 0;
+    n = fread(buf, 1, (size_t)cch - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
+    return (int)n;
+}
+
 static unsigned long long ReadU64(const char *path)
 {
     char buf[64];
     if (ReadLineFile(path, buf, sizeof(buf)) <= 0) return 0;
     return strtoull(buf, NULL, 10);
+}
+
+/* 是否是"真硬盘"：排除回环/内存盘/软RAID/device-mapper/光驱(sr)/软驱(fd)/可移动盘。
+ * ★ 2026-11-30：原来只排除 loop/ram/dm-/md，于是本机把光驱 sr0 当成了"主硬盘"
+ *   （readdir 顺序里 sr0 先于 sda），显示成 "VMware SATA CD00（0 GB）"。 */
+static int IsRealDisk(const char *dev)
+{
+    char p[320], v[16];
+    if (!strncmp(dev, "loop", 4) || !strncmp(dev, "ram", 3) ||
+        !strncmp(dev, "dm-", 3)   || !strncmp(dev, "md", 2)  ||
+        !strncmp(dev, "sr", 2)    || !strncmp(dev, "fd", 2)  ||
+        !strncmp(dev, "zram", 4)) return 0;
+    snprintf(p, sizeof(p), "/sys/block/%s/removable", dev);
+    if (ReadLineFile(p, v, sizeof(v)) > 0 && atoi(v) == 1) return 0;
+    return 1;
 }
 
 /* ---------------- 名称表（内部用） ---------------- */
@@ -289,7 +319,7 @@ static void FillGpu(HWCORE_INFO *info)
         char path[256];
         char uevent[512];
         snprintf(path, sizeof(path), "/sys/class/drm/%s/device/uevent", e->d_name);
-        if (ReadLineFile(path, uevent, sizeof(uevent)) <= 0) continue;
+        if (ReadFileAll(path, uevent, sizeof(uevent)) <= 0) continue;
 
         char ven[8] = { 0 }, dev[8] = { 0 };
         char *p = strstr(uevent, "PCI_ID=");
@@ -334,8 +364,7 @@ static void FillDisk(HWCORE_INFO *info)
         BOOL hasCap;
 
         if (e->d_name[0] == '.') continue;
-        if (!strncmp(e->d_name, "loop", 4) || !strncmp(e->d_name, "ram", 3) ||
-            !strncmp(e->d_name, "dm-", 3)   || !strncmp(e->d_name, "md", 2)) continue;
+        if (!IsRealDisk(e->d_name)) continue;
 
         snprintf(path, sizeof(path), "/sys/block/%s/device/model", e->d_name);
         ReadLineFile(path, model, sizeof(model));
@@ -385,7 +414,7 @@ static void FillNet(HWCORE_INFO *info)
         if (e->d_name[0] == '.' || !strcmp(e->d_name, "lo")) continue;
         char path[320], uevent[512] = { 0 };
         snprintf(path, sizeof(path), "/sys/class/net/%s/device/uevent", e->d_name);
-        if (ReadLineFile(path, uevent, sizeof(uevent)) <= 0) continue;   /* 虚拟口没有 device */
+        if (ReadFileAll(path, uevent, sizeof(uevent)) <= 0) continue;   /* 虚拟口没有 device */
 
         char ven[8] = { 0 }, dev[8] = { 0 };
         char *p = strstr(uevent, "PCI_ID=");
@@ -443,29 +472,38 @@ static void FillMonitor(HWCORE_INFO *info)
         if (ReadLineFile(path, st, sizeof(st)) <= 0 || strcmp(st, "connected") != 0) continue;
         count++;
 
-        snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", e->d_name);
-        FILE *f = fopen(path, "rb");
-        if (!f) continue;
-        unsigned char edid[512];
-        size_t n = fread(edid, 1, sizeof(edid), f);
-        fclose(f);
-        if (n < 0x48) continue;
-
         wchar_t nm[64] = L"";
-        for (int blk = 0x36; blk + 18 <= 0x6E; blk += 18) {
-            if (edid[blk] == 0 && edid[blk + 1] == 0 && edid[blk + 3] == 0xFC) {
-                int k = 0;
-                for (int t = 5; t < 18 && edid[blk + t] && edid[blk + t] != 0x0A && k < 63; t++)
-                    nm[k++] = (wchar_t)edid[blk + t];
-                nm[k] = 0;
-                break;
+        double inch = 0;
+        snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", e->d_name);
+        {
+            FILE *f = fopen(path, "rb");
+            if (f) {
+                unsigned char edid[512];
+                size_t n = fread(edid, 1, sizeof(edid), f);
+                fclose(f);
+                if (n >= 0x48) {
+                    int blk;
+                    for (blk = 0x36; blk + 18 <= 0x6E; blk += 18) {
+                        if (edid[blk] == 0 && edid[blk + 1] == 0 && edid[blk + 3] == 0xFC) {
+                            int k = 0, t;
+                            for (t = 5; t < 18 && edid[blk + t] && edid[blk + t] != 0x0A && k < 63; t++)
+                                nm[k++] = (wchar_t)edid[blk + t];
+                            nm[k] = 0;
+                            break;
+                        }
+                    }
+                    int hcm = edid[0x15], vcm = edid[0x16];
+                    inch = (hcm > 0 && vcm > 0) ? sqrt((double)hcm * hcm + (double)vcm * vcm) / 2.54 : 0;
+                }
             }
         }
-        int hcm = edid[0x15], vcm = edid[0x16];
-        double inch = (hcm > 0 && vcm > 0) ? sqrt((double)hcm * hcm + (double)vcm * vcm) / 2.54 : 0;
         if (!first[0]) {
             if (nm[0] && inch > 0) swprintf(first, 160, L"%ls（%.1f 英寸）", nm, inch);
-            else CopyW(first, 160, nm);
+            else if (nm[0]) CopyW(first, 160, nm);
+            else {   /* 无 EDID（虚拟机/采集受限）：至少报接口名（去掉 cardN- 前缀） */
+                const char *conn = strchr(e->d_name, '-');
+                Utf8ToW(conn ? conn + 1 : e->d_name, first, 160);
+            }
             info->monitorInch = inch;
         }
     }
@@ -560,8 +598,7 @@ static int NthBlockDev(int index, char *name, int cch)
     if (!d) return 0;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
-        if (!strncmp(e->d_name, "loop", 4) || !strncmp(e->d_name, "ram", 3) ||
-            !strncmp(e->d_name, "dm-", 3)   || !strncmp(e->d_name, "md", 2)) continue;
+        if (!IsRealDisk(e->d_name)) continue;
         if (n == index) { snprintf(name, cch, "%s", e->d_name); closedir(d); return 1; }
         n++;
     }
@@ -641,6 +678,27 @@ int WINAPI HWCORE_GetCpuTemp(double *celsius)
             if (valid && off > 0 && off <= 110) {
                 *celsius = (double)((long)tjmax - (long)off);
                 return 0;
+            }
+        }
+    }
+
+    /* hwmon（coretemp / k10temp / zenpower / cpu_thermal）—— 不需要 root，优先于 thermal */
+    {
+        int h;
+        for (h = 0; h < 16; h++) {
+            char hp[256], hn[64] = { 0 }, hv[32];
+            FILE *hf;
+            snprintf(hp, sizeof(hp), "/sys/class/hwmon/hwmon%d/name", h);
+            hf = fopen(hp, "rb");
+            if (!hf) continue;
+            if (fscanf(hf, "%63s", hn) != 1) hn[0] = 0;
+            fclose(hf);
+            if (!(strstr(hn, "coretemp") || strstr(hn, "k10temp") ||
+                  strstr(hn, "zenpower") || strstr(hn, "cpu"))) continue;
+            snprintf(hp, sizeof(hp), "/sys/class/hwmon/hwmon%d/temp1_input", h);
+            if (ReadLineFile(hp, hv, sizeof(hv)) > 0) {
+                long mv = strtol(hv, NULL, 10);
+                if (mv > 1000 && mv < 150000) { *celsius = mv / 1000.0; return 0; }
             }
         }
     }
@@ -751,8 +809,7 @@ int WINAPI HWCORE_GetDiskCount(int *count)
     while ((e = readdir(d))) {
         char model[128] = { 0 }, path[320];
         if (e->d_name[0] == '.') continue;
-        if (!strncmp(e->d_name, "loop", 4) || !strncmp(e->d_name, "ram", 3) ||
-            !strncmp(e->d_name, "dm-", 3)   || !strncmp(e->d_name, "md", 2)) continue;
+        if (!IsRealDisk(e->d_name)) continue;
         snprintf(path, sizeof(path), "/sys/block/%s/device/model", e->d_name);
         ReadLineFile(path, model, sizeof(model));
         if (model[0]) n++;
@@ -923,14 +980,20 @@ static void LnScanHwmon(void)
     if (g_lnScanned) return;
     g_lnScanned = 1;
     for (h = 0; h < 16 && (g_lnTempN < LN_SENSOR_MAX || g_lnFanN < LN_SENSOR_MAX); h++) {
-        /* 该 hwmon 存在吗 */
+        /* 该 hwmon 存在吗；顺带读 name —— CPU 专属的（coretemp/k10temp/zenpower）
+         * 温度走 HWCORE_GetCpuTemp，不再混进"主板温度"通道。 */
+        char hname[64] = { 0 };
+        int isCpu;
         snprintf(p, sizeof(p), "/sys/class/hwmon/hwmon%d/name", h);
         {
             FILE *f = fopen(p, "rb");
             if (!f) continue;
+            if (fscanf(f, "%63s", hname) != 1) hname[0] = 0;
             fclose(f);
         }
-        for (i = 1; i <= 16 && g_lnTempN < LN_SENSOR_MAX; i++) {
+        isCpu = (strstr(hname, "coretemp") || strstr(hname, "k10temp") ||
+                 strstr(hname, "zenpower") || strstr(hname, "cpu")) != NULL;
+        for (i = 1; !isCpu && i <= 16 && g_lnTempN < LN_SENSOR_MAX; i++) {
             snprintf(p, sizeof(p), "/sys/class/hwmon/hwmon%d/temp%d_input", h, i);
             if (!LnReadMilli(p, &mv)) continue;
             if (mv <= 0) continue;
