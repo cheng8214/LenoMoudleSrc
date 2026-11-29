@@ -835,6 +835,121 @@ int WINAPI HWCORE_CollectInfo(HWCORE_INFO *info)
 
 DWORD WINAPI HWCORE_GetVersion(void) { return HWCORE_VERSION; }
 
+/* ============================================================================
+ * ★ 2026-11-29：**Windows 专属能力的 POSIX 降级桩**（用户要求跨平台一致）
+ * ----------------------------------------------------------------------------
+ * 为什么要有：lib/Hw.leno 是**一套门面**，Windows/Linux/macOS 共用同一份 Leno 代码。
+ *   如果 .so 里少一个导出符号，Leno 侧编译不报错、运行时一调就崩 —— 必须在导出层面补齐。
+ * 口径（与 Windows 侧"读不到"完全一致）：
+ *   · 返回 -1  = 该能力在此平台不可用（调用方据此显示"— / 未读取"）
+ *   · 返回 0   = 成功但没有数据（如 count=0）
+ * 说明：这些能力目前只有 Windows 后端实现（SIO/主板传感器、MSR、PDH、电池、NVMe 写入量）；
+ *   Linux 的等价数据在 hw_posix.c 上面那些 sysfs 实现里（有就继续用），
+ *   这里只补"Windows 有、POSIX 没有"的符号，**不改已有行为** ✓
+ * ========================================================================== */
+int WINAPI HWCORE_InfoJson(char *buf, int cch, int *outLen)
+{
+    (void)buf; (void)cch;
+    if (outLen) *outLen = 0;
+    return -1;
+}
+
+int WINAPI HWCORE_CpuInfoJson(char *buf, int cch)
+{
+    (void)buf; (void)cch;
+    return -1;
+}
+
+int WINAPI HWCORE_GetBoardTempCount(int *count)
+{
+    if (count) *count = 0;
+    return -1;
+}
+
+int WINAPI HWCORE_GetBoardTemp(int index, double *celsius)
+{
+    (void)index; (void)celsius;
+    return -1;
+}
+
+int WINAPI HWCORE_GetSioFanCount(int *count)
+{
+    if (count) *count = 0;
+    return -1;
+}
+
+int WINAPI HWCORE_GetSioFanSpeed(int index, int *rpm)
+{
+    (void)index; (void)rpm;
+    return -1;
+}
+
+int WINAPI HWCORE_GetSioInfo(int *chipId, int *revision, int *basePort)
+{
+    (void)chipId; (void)revision; (void)basePort;
+    return -1;
+}
+
+int WINAPI HWCORE_GetSioRawId(int *chipId, int *revision, int *cfgPort)
+{
+    (void)chipId; (void)revision; (void)cfgPort;
+    return -1;
+}
+
+int WINAPI HWCORE_GetSioDrvDiag(int *stage, int *sysErr)
+{
+    (void)stage; (void)sysErr;
+    return -1;
+}
+
+int WINAPI HWCORE_GetSioTempNameId(int index) { (void)index; return 0; }
+
+int WINAPI HWCORE_GetSioModelId(void) { return 0; }
+
+int WINAPI HWCORE_GetSioVoltCount(int *count)
+{
+    if (count) *count = 0;
+    return -1;
+}
+
+int WINAPI HWCORE_GetSioVolt(int index, double *volts)
+{
+    (void)index; (void)volts;
+    return -1;
+}
+
+int WINAPI HWCORE_GetSioVoltNameId(int index) { (void)index; return 0; }
+
+int WINAPI HWCORE_GetCpuLoad(int *percent)
+{
+    (void)percent;
+    return -1;
+}
+
+int WINAPI HWCORE_GetMemLoad(int *percent)
+{
+    (void)percent;
+    return -1;
+}
+
+int WINAPI HWCORE_GetBattery(int *percent, int *onAc)
+{
+    (void)percent; (void)onAc;
+    return -1;
+}
+
+int WINAPI HWCORE_GetDiskWrittenGb(int index, double *gb)
+{
+    (void)index; (void)gb;
+    return -1;
+}
+
+int WINAPI HWCORE_ReadMsr(int index, unsigned *lo, unsigned *hi)
+{
+    (void)index; (void)lo; (void)hi;
+    return -1;
+}
+
 const wchar_t * WINAPI HWCORE_GetVersionString(void)
 {
     return L"hwcore 4.0 (2026-11-29) / POSIX backend (Linux sysfs, macOS sysctl)";
