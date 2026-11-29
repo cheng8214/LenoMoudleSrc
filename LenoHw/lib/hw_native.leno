@@ -22,6 +22,8 @@ clib hwcore {
     i32 HWCORE_GetDiskCount(Ptr count)
     i32 HWCORE_GetDiskTemp(i32 index, Ptr celsius)
     i32 HWCORE_GetDiskHealth(i32 index, Ptr healthPct, Ptr powerOnHours)
+    // ★ 2026-11-29：NVMe 累计写入量（GB）；非 NVMe 返回 -1
+    i32 HWCORE_GetDiskWrittenGb(i32 index, Ptr gb)
     i32 HWCORE_GetFanSpeed(i32 index, Ptr rpm)
     i32 HWCORE_GetBoardTempCount(Ptr count)
     i32 HWCORE_GetBoardTemp(i32 index, Ptr celsius)
@@ -216,7 +218,7 @@ export func disk_health(int index): Dict {
     Ptr hp = ffi.malloc(4)
     Ptr poh = ffi.malloc(4)
     int rc = l.HWCORE_GetDiskHealth(index, hp, poh) as int
-    Dict d = {"ok": false, "health": 0, "hours": 0}
+    Dict d = {"ok": false, "health": 0, "hours": 0, "writtenGb": -1.0}
     if rc == 0 {
         d["ok"] = true
         d["health"] = ffi.read_int(hp, 0)
@@ -224,6 +226,13 @@ export func disk_health(int index): Dict {
     }
     ffi.free(hp)
     ffi.free(poh)
+    {
+        Ptr w = ffi.malloc(8)
+        if (l.HWCORE_GetDiskWrittenGb(index, w) as int) == 0 {
+            d["writtenGb"] = ffi.read_double(w, 0)
+        }
+        ffi.free(w)
+    }
     return d
 }
 

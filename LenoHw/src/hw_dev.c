@@ -44,7 +44,9 @@ typedef struct _HW_ATA_PT_EX {
  * HealthPercentage / rotation 字符串，说明它同样靠 NVMe SMART log page 与 ATA IDENTIFY
  * 判定健康度、温度与机械/固态。这里用系统 IOCTL 复刻，不需要驱动。
  */
-static BOOL QueryNvmeSmart(HANDLE h, int *tempC, int *healthPct, int *poh)
+/* ★ 2026-11-29：把 NVMe SMART/Health 日志**原样**取回来（512 字节）
+ *   拆出来是为了让"写入量"（log 0x90 的 Data Units Written）与温度/健康共用同一次 IOCTL ✓ */
+static BOOL QueryNvmeLogRaw(HANDLE h, BYTE *log, DWORD logLen)
 {
     struct {
         STORAGE_PROPERTY_QUERY          Query;
@@ -72,9 +74,37 @@ static BOOL QueryNvmeSmart(HANDLE h, int *tempC, int *healthPct, int *poh)
     if (d->Version != 1 || d->ProtocolSpecificData.ProtocolDataOffset < sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA))
         return FALSE;
 
-    BYTE *log = (BYTE *)&d->ProtocolSpecificData + d->ProtocolSpecificData.ProtocolDataOffset;
+    memcpy(log, (BYTE *)&d->ProtocolSpecificData + d->ProtocolSpecificData.ProtocolDataOffset,
+           logLen < 512 ? logLen : 512);
+    return TRUE;
+}
+
+static BOOL QueryNvmeSmart(HANDLE h, int *tempC, int *healthPct, int *poh)
+{
+    BYTE log[512];
+    if (!QueryNvmeLogRaw(h, log, sizeof(log))) return FALSE;
     if (!HwParseNvmeLog(log, 512, tempC, healthPct, poh)) return FALSE;
     return TRUE;
+}
+
+/* ★ 2026-11-29：NVMe **累计写入量**（GB）—— SMART log 偏移 0x90 起 16 字节小端，
+ *   单位是 512,000 字节（NVMe 规范：Data Units Written，1 unit = 1000 × 512B）✓ */
+static HANDLE OpenDrive(int index);
+
+int HwDevDiskWrittenGb(int index, double *gb)
+{
+    HANDLE h;
+    BYTE log[512];
+    unsigned long long units = 0;
+    int i;
+    if (!gb || index < 0) return -2;
+    h = OpenDrive(index);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (!QueryNvmeLogRaw(h, log, sizeof(log))) { CloseHandle(h); return -1; }
+    for (i = 15; i >= 0; i--) units = (units << 8) | (unsigned long long)log[0x90 + i];
+    CloseHandle(h);
+    *gb = (double)units * 512000.0 / 1e9;
+    return 0;
 }
 
 /* ATA IDENTIFY DEVICE：word 217 == 1 表示非旋转介质（SSD） */

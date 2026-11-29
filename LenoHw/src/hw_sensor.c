@@ -259,6 +259,12 @@ int WINAPI HWCORE_GetDiskHealth(int index, int *healthPct, int *powerOnHours)
     return HwDevDiskHealth(index, healthPct, powerOnHours);
 }
 
+/* ★ 2026-11-29：NVMe 累计写入量（GB） */
+int WINAPI HWCORE_GetDiskWrittenGb(int index, double *gb)
+{
+    return HwDevDiskWrittenGb(index, gb);
+}
+
 /* 显卡风扇转速：桌面平台的主板风扇走 SIO/EC（见下方 HWCORE_GetSioFanSpeed），
  * 这里只负责显卡自带风扇（NVAPI tach），不支持时明确返回 -1，不给假数据。 */
 int WINAPI HWCORE_GetFanSpeed(int index, int *rpm)
