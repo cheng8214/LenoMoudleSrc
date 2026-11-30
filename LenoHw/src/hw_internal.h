@@ -91,6 +91,8 @@ int  HwDevGpuCount(void);
 int  HwDevGpuTemp(int index, double *celsius);
 int  HwDevGpuLoad(int index, int *percent);
 int  HwDevGpuFanRpm(int index, int *rpm);   /* 1=有读数 0=不支持 */
+/* ★ 2026-11-30：单块盘的身份（型号 UTF-8 / 容量字节 / 1=固态 0=机械 -1=未知 / 总线类型） */
+int  HwDevDiskDesc(int index, char *buf, int cch, unsigned long long *bytes, int *isSsd, int *busType);
 
 /* 主板 SIO/EC（hw_sio.c）：Nuvoton NCT6683D/6686D/6687D，经 RwDrv 端口通道读 EC 空间 */
 int  HwSioBoardTempCount(void);

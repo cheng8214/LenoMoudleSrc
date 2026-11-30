@@ -885,6 +885,59 @@ static HANDLE OpenDrive(int index)
                        NULL, OPEN_EXISTING, 0, NULL);
 }
 
+/* ★ 2026-11-30：**单块盘的身份**（型号 / 容量 / 固态 or 机械 / 总线类型）——
+ *   原来模块只报一块"主硬盘"，界面就没法把两块盘分别列出来。这里按 PhysicalDriveN
+ *   查 STORAGE_DEVICE_DESCRIPTOR（与 CollectDisk 同一来源），容量走
+ *   IOCTL_DISK_GET_LENGTH_INFO，机械/固态先看 BusType（NVMe 一定是固态），
+ *   再退回 ATA IDENTIFY word217。名字按 UTF-8 写回（界面直接用）✓ */
+int HwDevDiskDesc(int index, char *buf, int cch, unsigned long long *bytes, int *isSsd, int *busType)
+{
+    HANDLE h;
+    BYTE raw[1024];
+    DWORD ret = 0;
+    STORAGE_PROPERTY_QUERY q;
+    STORAGE_DEVICE_DESCRIPTOR *d;
+    GET_LENGTH_INFORMATION len;
+
+    if (index < 0) return -2;
+    if (bytes) *bytes = 0;
+    if (isSsd) *isSsd = -1;
+    if (busType) *busType = 0;
+    if (buf && cch > 0) buf[0] = 0;
+
+    h = OpenDrive(index);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+
+    ZeroMemory(raw, sizeof(raw));
+    ZeroMemory(&q, sizeof(q));
+    q.PropertyId = StorageDeviceProperty;
+    q.QueryType  = PropertyStandardQuery;
+    if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), raw, sizeof(raw), &ret, NULL)) {
+        wchar_t wname[128] = L"";
+        d = (STORAGE_DEVICE_DESCRIPTOR *)raw;
+        if (d->ProductIdOffset && d->ProductIdOffset < ret) {
+            MultiByteToWideChar(CP_ACP, 0, (char *)raw + d->ProductIdOffset, -1, wname, 128);
+            HW_Trim(wname);
+        }
+        if (buf && cch > 0 && wname[0])
+            WideCharToMultiByte(CP_UTF8, 0, wname, -1, buf, cch, NULL, NULL);
+        if (busType) *busType = (int)d->BusType;
+        if (isSsd && d->BusType == BusTypeNvme) *isSsd = 1;
+    }
+
+    ZeroMemory(&len, sizeof(len));
+    if (DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &len, sizeof(len), &ret, NULL)
+        && bytes)
+        *bytes = (unsigned long long)len.Length.QuadPart;
+
+    if (isSsd && *isSsd < 0) {
+        int ssd = -1;
+        if (QueryAtaRotation(h, &ssd)) *isSsd = ssd;
+    }
+    CloseHandle(h);
+    return 0;
+}
+
 int HwDevDiskCount(void)
 {
     int i, n = 0;

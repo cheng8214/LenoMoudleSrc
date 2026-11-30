@@ -265,6 +265,13 @@ int WINAPI HWCORE_GetDiskWrittenGb(int index, double *gb)
     return HwDevDiskWrittenGb(index, gb);
 }
 
+/* ★ 2026-11-30：单块盘的型号/容量/介质/总线（见 hwcore.h） */
+int WINAPI HWCORE_GetDiskDesc(int index, char *buf, int cch,
+                              unsigned long long *bytes, int *isSsd, int *busType)
+{
+    return HwDevDiskDesc(index, buf, cch, bytes, isSsd, busType);
+}
+
 /* ★ 2026-11-29：CPU 总占用 / 内存占用 */
 int WINAPI HWCORE_GetCpuLoad(int *percent)
 {

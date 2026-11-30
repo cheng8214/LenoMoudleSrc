@@ -162,6 +162,10 @@ HWAPI int WINAPI HWCORE_GetDiskTemp(int index, double *celsius);
 HWAPI int WINAPI HWCORE_GetDiskHealth(int index, int *healthPct, int *powerOnHours);
 /* ★ 2026-11-29：NVMe 累计写入量（GB）；非 NVMe / 读不到返回 -1 */
 HWAPI int WINAPI HWCORE_GetDiskWrittenGb(int index, double *gb);
+/* ★ 2026-11-30：单块盘的型号/容量/介质/总线（界面按块列出所有盘用；名字是 UTF-8）
+ *   0 = 成功；-1 = 打开失败（该 index 没有盘） */
+HWAPI int WINAPI HWCORE_GetDiskDesc(int index, char *buf, int cch,
+                                    unsigned long long *bytes, int *isSsd, int *busType);
 /* ★ 2026-11-29：CPU 总占用 / 内存占用（百分比；读不到 -1） */
 HWAPI int WINAPI HWCORE_GetCpuLoad(int *percent);
 HWAPI int WINAPI HWCORE_GetMemLoad(int *percent);
