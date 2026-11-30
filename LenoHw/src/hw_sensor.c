@@ -338,6 +338,28 @@ int WINAPI HWCORE_GetSioVoltNameId(int index)
     return HwSioVoltNameId(index);
 }
 
+/* ★ 2026-11-30：主板级通道名（LHM 生成的板级表；0 = 有名字） */
+int WINAPI HWCORE_GetSioVoltName(int index, char *buf, int cch)
+{
+    return HwSioVoltName(index, buf, cch);
+}
+
+int WINAPI HWCORE_GetSioTempName(int index, char *buf, int cch)
+{
+    return HwSioTempName(index, buf, cch);
+}
+
+int WINAPI HWCORE_GetSioFanName(int index, char *buf, int cch)
+{
+    return HwSioFanName(index, buf, cch);
+}
+
+/* ★ 2026-11-30：诊断 —— 这块板子有没有命中 LHM 的板级表 */
+int WINAPI HWCORE_GetSioBoardMatch(char *buf, int cch)
+{
+    return HwSioBoardMatch(buf, cch);
+}
+
 int WINAPI HWCORE_GetSioFanCount(int *count)
 {
     int n;

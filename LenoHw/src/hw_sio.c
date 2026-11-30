@@ -1,13 +1,16 @@
 /*
- * hw_sio.c -- 主板 SIO/EC 传感器（Nuvoton NCT6683D / NCT6686D / NCT6687D）
+ * hw_sio.c -- 主板 SIO/EC 传感器（Nuvoton NCT67xx / ITE IT87xx / Winbond W836xx / Fintek F718xx）
  *
  * 通道：RWEverything 的 RwDrv.sys（图吧工具箱自带、签名有效、设备可直接打开）
- *   协议来自 RwDrv.sys 反汇编（不是猜的）：
- *     IOCTL 0x222828 = out *(u16*)buf <- buf[8] ; in *(u16*)(buf+4) -> [buf+0xC]
- *     输入布局：[buf+0]=写端口 u16, [buf+4]=读端口 u16, [buf+8]=写值 u8
- *   已在 probe_rwdrv.c / read_sio.c 实测可用（CMOS 自检通过）。
+ *   协议来自 RwDrv.sys 反汇编（不是猜的），功能码：
+ *     0x222810 = in byte   （port@buf+0 → 值@buf+4）      ← 只读，寄存器读一律用它
+ *     0x222814 = out byte  （port@buf+0, val@buf+4）
+ *     0x222820 = in dword  / 0x222824 = out dword         （PCI 配置空间 0xCF8/0xCFC 用）
+ *     0x222828 = out byte + in byte（port@0 / port@4 / val@8 → 值@0xC）
+ *   ⚠ 0x222828 在读之前会先写 buf[8]（调用处传 0）⇒ 用它会顺手把 0 写进读到的寄存器，
+ *     HWM 里 RW 的（风扇分频 / PWM）会被清零。所以注册器读只用 0x222810 ✓
  *
- * 读法依据 LibreHardwareMonitor Nct677X.cs：
+ * 读法依据 LibreHardwareMonitor：
  *   NCT6683D/6686D/6687D 走 EC 空间，不走传统 bank(0x4E/0x5)：
  *     base + 0x04 = PAGE 寄存器（同时是访问权标志，0xFF = 空闲）
  *     base + 0x05 = INDEX
@@ -15,6 +18,12 @@
  *   时序：等 [base+4]==0xFF -> 写 page -> 写 index, 读 data -> 写 0xFF 释放
  *   温度 0x100,0x102,...,0x10C(page 1)：T = (sbyte)data + 0.5*((data[reg+1]>>7)&1)
  *   风扇 0x140,0x142,...,0x15E(page 1)：rpm = (data[reg]<<8)|data[reg+1]（直接 RPM）
+ *   其余家族（NCT67xx banked / IT87xx / W836xx / F718xx）：写 base+5 ← 寄存器号，
+ *   读 base+6（ITE 与 Fintek 没有 bank 概念；Winbond 先用 base+5←0x4E / base+6←bank）
+ *
+ * ★ 2026-11-30：**芯片认不到时先看 PCH 的 LPC 译码窗口**（见 SioEnsureDecode）——
+ *   HUANANZHI B75 就是 BIOS 把 0x2E/0x4E 的译码窗口关了，端口读回 0xFF，
+ *   看起来像"没有 SIO/芯片不支持"，实际补一个 Generic I/O Range 就通了（IT8772E）。
  *
  * 返回约定与其它模块一致：0=成功，-1=该硬件/通道不支持，-2=参数非法。
  */
@@ -38,6 +47,9 @@ static unsigned short g_dat = 0x4F;        /* 配置数据口 */
 /* 前向声明：ITE 段排在 RwWrRd / g_base 的定义之前（本文件顺序：ITE 常量 → 驱动通道 → HWM 访问） */
 static unsigned short g_base;
 static int RwWrRd(unsigned short wrPort, unsigned char val, unsigned short rdPort, unsigned char *out);
+static int RwPortIn(unsigned short port, unsigned char *out);
+static int RwPortOut(unsigned short port, unsigned char val);
+static void SioNuvotonUnlock(int model);
 
 /* ============================================================================
  * ITE IT87xx 家族（★ 2026-11-29 照 LibreHardwareMonitor IT87XX.cs / LpcIO.cs 复刻）
@@ -51,16 +63,22 @@ static int RwWrRd(unsigned short wrPort, unsigned char val, unsigned short rdPor
  *   · HWM 寄存器访问：写 base+5 <- 寄存器号，读 base+6（与 Nuvoton 同形）
  *   · 温度 0x29..0x2E（sbyte，0 < v < 127 才有效）
  *   · 风扇 6 路：0x0D/0x0E/0x0F/0x80/0x82/0x4C（低字节）+ 0x18/0x19/0x1A/0x81/0x83/0x4D（高字节）
+ *     IT8665E / IT8625E 的第 6 路换成 0x93/0x94（LHM 的 *_ALT 表，整表替换）
  *     16 位计数：RPM = 1.35e6 / (count*2)；8 位：RPM = 1.35e6 / (v*divisor)，divisor 在 0x0B
- *   ⚠ 各芯片的"是否 16 位计数"有版本差异（LHM 对 IT8705F/IT8712F 按版本判），这里
- *     统一按"寄存器 0x0C 的 bit0 之外可用"的简化判定 + 数值范围过滤，后续按实机再收紧 ✓
+ *   ⚠ 各芯片的"是否 16 位计数"有版本差异（LHM 对 IT8705F/IT8712F 按版本判）；另外
+ *     **FAN3/FAN4/FAN5 是否真的在 16 位模式要读寄存器 0x0C 的 bit4/bit5/bit2**
+ *     （IT8665E 的 FAN5 在 0x0B 的 bit3）—— 位为 0 时该通道读出来是垃圾，
+ *     LHM 直接标成不可用 ✓
  * ========================================================================== */
 enum {
     MI_UNKNOWN = 0,
     MI_8613 = 20, MI_8620, MI_8625, MI_8628, MI_8631, MI_8655, MI_8665,
     MI_8686, MI_8688, MI_8689, MI_8695, MI_8696, MI_8705, MI_8712,
     MI_8716, MI_8718, MI_8720, MI_8721, MI_8726, MI_8728, MI_8733,
-    MI_8771, MI_8772, MI_8790, MI_8792
+    MI_8771, MI_8772, MI_8790, MI_8792,
+    /* ★ 2026-11-30：后补的型号**追加在末尾**，不插在中间 —— 这些编号是跨模块/界面的
+     *   （hw_viewer 的 sioName 按编号映射），插队会把已有编号全顶掉 ✓ */
+    MI_8638 = 45
 };
 
 static int IteIdentify(unsigned short idw)
@@ -71,6 +89,7 @@ static int IteIdentify(unsigned short idw)
     case 0x8625: return MI_8625;
     case 0x8628: return MI_8628;
     case 0x8631: return MI_8631;
+    case 0x8638: return MI_8638;
     case 0x8655: return MI_8655;
     case 0x8665: return MI_8665;
     case 0x8686: return MI_8686;
@@ -95,7 +114,7 @@ static int IteIdentify(unsigned short idw)
     return MI_UNKNOWN;
 }
 
-#define ITE_TEMP_COUNT 6
+#define ITE_TEMP_COUNT 7
 #define ITE_FAN_COUNT  6
 
 /* ★ 2026-11-29：**各型号的通道数**（照 LHM IT87XX.cs 的 switch 表；没列到的走 default 9/3/5） */
@@ -111,9 +130,10 @@ static void IteProfile(int m)
     case MI_8625: g_iteVoltN = 7;  g_iteTempN = 3; g_iteFanN = 6; break;
     case MI_8628: g_iteVoltN = 10; g_iteTempN = 6; g_iteFanN = 6; break;
     case MI_8631: g_iteVoltN = 9;  g_iteTempN = 2; g_iteFanN = 2; break;
+    case MI_8638: g_iteVoltN = 9;  g_iteTempN = 2; g_iteFanN = 2; break;
     case MI_8655: g_iteVoltN = 9;  g_iteTempN = 6; g_iteFanN = 3; break;
     case MI_8665: g_iteVoltN = 9;  g_iteTempN = 6; g_iteFanN = 6; break;
-    case MI_8686: g_iteVoltN = 10; g_iteTempN = 6; g_iteFanN = 6; break;
+    case MI_8686: g_iteVoltN = 10; g_iteTempN = 7; g_iteFanN = 6; break;   /* LHM：IT8686E 有 7 路温度 */
     case MI_8688: g_iteVoltN = 11; g_iteTempN = 6; g_iteFanN = 6; break;
     case MI_8689: g_iteVoltN = 10; g_iteTempN = 6; g_iteFanN = 6; break;
     case MI_8695: g_iteVoltN = 9;  g_iteTempN = 3; g_iteFanN = 3; break;   /* IT87952E */
@@ -127,10 +147,13 @@ static void IteProfile(int m)
 static int g_vendor = 0;              /* 0 = Nuvoton/banked，1 = ITE */
 static int g_iteModel = MI_UNKNOWN;
 
-/* HWM 寄存器读：写 base+5 <- reg，读 base+6（与 Nuvoton 的 BankedRead 同形，但没有 bank 概念） */
+/* HWM 寄存器读：写 base+5 <- reg，读 base+6（与 Nuvoton 的 BankedRead 同形，但没有 bank 概念）
+ * ★ 2026-11-30：读走 RwPortIn（只读），不要用 RwWrRd —— 那个原语在读之前会先写 0 到
+ *   读端口，等于把 HWM 里 RW 的寄存器（风扇分频 0x0B / PWM 0x15-0x1A）清零 ✓ */
 static int IteRead(unsigned char reg, unsigned char *out)
 {
-    return RwWrRd((unsigned short)(g_base + 0x05), reg, (unsigned short)(g_base + 0x06), out);
+    if (!RwPortOut((unsigned short)(g_base + 0x05), reg)) return 0;
+    return RwPortIn((unsigned short)(g_base + 0x06), out);
 }
 /* ============================================================================
  * Winbond W836xx（★ 2026-11-29 照 LibreHardwareMonitor W836XX.cs 复刻）
@@ -168,10 +191,10 @@ static int WbIdentify(unsigned char id, unsigned char rev)
 
 static int WbRead(unsigned char bank, unsigned char reg, unsigned char *out)
 {
-    unsigned char t = 0;
-    if (!RwWrRd((unsigned short)(g_base + 0x05), 0x4E, (unsigned short)(g_base + 0x06), &t)) return 0;
-    if (!RwWrRd((unsigned short)(g_base + 0x06), bank, (unsigned short)(g_base + 0x06), &t)) return 0;
-    return RwWrRd((unsigned short)(g_base + 0x05), reg, (unsigned short)(g_base + 0x06), out);
+    if (!RwPortOut((unsigned short)(g_base + 0x05), 0x4E)) return 0;
+    if (!RwPortOut((unsigned short)(g_base + 0x06), bank)) return 0;
+    if (!RwPortOut((unsigned short)(g_base + 0x05), reg)) return 0;
+    return RwPortIn((unsigned short)(g_base + 0x06), out);
 }
 
 /* ★ 2026-11-29：Winbond 的"这一路其实是 PECI"标记（LHM W836XX.cs 的 _peciTemperature）：
@@ -239,7 +262,8 @@ static void FnProfile(int m)
 /* Fintek 的 HWM 寄存器读：与 ITE 同形（写 base+5，读 base+6） */
 static int FnRead(unsigned char reg, unsigned char *out)
 {
-    return RwWrRd((unsigned short)(g_base + 0x05), reg, (unsigned short)(g_base + 0x06), out);
+    if (!RwPortOut((unsigned short)(g_base + 0x05), reg)) return 0;
+    return RwPortIn((unsigned short)(g_base + 0x06), out);
 }
 
 /* ============================================================================
@@ -374,6 +398,16 @@ static unsigned short g_base = 0;
 static unsigned char g_raw_id  = 0;
 static unsigned char g_raw_rev = 0;
 static unsigned short g_raw_port = 0;   /* 实际响应的配置索引口（0x4E / 0x2E；0 = 都没响应） */
+/* ★ 2026-11-30：1 = 这颗芯片要 ITE 的四拍（0x87/0x01/0x55/0xAA）才进得去配置模式 */
+static int            g_unlock = 0;
+
+/* ★ 2026-11-30：**主板级传感器表**（LHM 生成，见 src/hw_sio_boards.c）
+ *   芯片级只能给出"原始读数 + 通用名"；通道叫 CPUTIN 还是 +3VSB、电压要不要按分压比
+ *   换算，是**主板级**的信息 ⇒ 认到芯片后再按 SMBIOS 的厂商/型号查一次表 ✓ */
+static const HwLhmBoard *g_board = 0;      /* 0 = 这块板子不在表里（走芯片级默认） */
+static char g_bdMfr[64]  = { 0 };          /* SMBIOS Type2 BaseBoardManufacturer */
+static char g_bdProd[64] = { 0 };          /* SMBIOS Type2 BaseBoardProduct */
+static int  g_bdTried    = 0;
 /* ★ 2026-11-29：1 = 传统 bank 切换协议（NCT6791D），0 = EC 空间协议（NCT6683/86/87） */
 static int g_banked = 0;
 static CRITICAL_SECTION g_cs;
@@ -447,41 +481,279 @@ int HwSioDrvDiag(unsigned int *stage, unsigned int *sysErr)
     return 0;
 }
 
+/* ★ 2026-11-30：**只读 / 只写的端口原语**（功能码从 RwDrv.sys 反汇编确认）：
+ *   0x222810 = in  byte   （port@buf+0 → 值@buf+4）
+ *   0x222814 = out byte   （port@buf+0, val@buf+4）
+ *   0x222820 = in  dword  （port@buf+0 → 值@buf+4）
+ *   0x222824 = out dword  （port@buf+0, val@buf+4）
+ *   0x222828 = out byte + in byte（原来全用这一个）
+ *   为什么必须补：0x222828 在**读之前先写** buf[8]（调用处都传 0）⇒ 读任何寄存器都
+ *   顺手把 0 写进去。只读寄存器（温度/芯片 id）看不出来，但 HWM 里 RW 的
+ *   （风扇分频 0x0B、PWM 控制 0x15-0x1A）会被清零，是有真实副作用的 bug ✓ */
+#define RW_PORT_IN_BYTE    0x222810
+#define RW_PORT_OUT_BYTE   0x222814
+#define RW_PORT_IN_DWORD   0x222820
+#define RW_PORT_OUT_DWORD  0x222824
+
+static int RwPortIn(unsigned short port, unsigned char *out)
+{
+    unsigned char buf[8];
+    DWORD ret = 0;
+    if (!RwOpen()) return 0;
+    memset(buf, 0, sizeof(buf));
+    *(unsigned short *)(buf + 0) = port;
+    if (!DeviceIoControl(g_rw, RW_PORT_IN_BYTE, buf, 8, buf, 8, &ret, NULL)) {
+        g_rw_stage = 5; g_rw_err = GetLastError();
+        return 0;
+    }
+    if (out) *out = buf[4];
+    return 1;
+}
+
+static int RwPortOut(unsigned short port, unsigned char val)
+{
+    unsigned char buf[8];
+    DWORD ret = 0;
+    if (!RwOpen()) return 0;
+    memset(buf, 0, sizeof(buf));
+    *(unsigned short *)(buf + 0) = port;
+    buf[4] = val;
+    if (!DeviceIoControl(g_rw, RW_PORT_OUT_BYTE, buf, 8, buf, 8, &ret, NULL)) {
+        g_rw_stage = 5; g_rw_err = GetLastError();
+        return 0;
+    }
+    return 1;
+}
+
+static int RwPortIn32(unsigned short port, unsigned int *out)
+{
+    unsigned char buf[8];
+    DWORD ret = 0;
+    if (!RwOpen()) return 0;
+    memset(buf, 0, sizeof(buf));
+    *(unsigned short *)(buf + 0) = port;
+    if (!DeviceIoControl(g_rw, RW_PORT_IN_DWORD, buf, 8, buf, 8, &ret, NULL)) {
+        g_rw_stage = 5; g_rw_err = GetLastError();
+        return 0;
+    }
+    if (out) *out = *(unsigned int *)(buf + 4);
+    return 1;
+}
+
+static int RwPortOut32(unsigned short port, unsigned int val)
+{
+    unsigned char buf[8];
+    DWORD ret = 0;
+    if (!RwOpen()) return 0;
+    memset(buf, 0, sizeof(buf));
+    *(unsigned short *)(buf + 0) = port;
+    *(unsigned int *)(buf + 4) = val;
+    if (!DeviceIoControl(g_rw, RW_PORT_OUT_DWORD, buf, 8, buf, 8, &ret, NULL)) {
+        g_rw_stage = 5; g_rw_err = GetLastError();
+        return 0;
+    }
+    return 1;
+}
+
+/* PCI 配置空间（0xCF8/0xCFC，只用 dword 读写 —— 保证"读"不会真的写寄存器） */
+static int PciRead32(unsigned char bus, unsigned char dev, unsigned char fn,
+                     unsigned char off, unsigned int *val)
+{
+    unsigned int addr = 0x80000000u | ((unsigned int)bus << 16)
+                      | ((unsigned int)(dev & 0x1F) << 11) | ((unsigned int)(fn & 7) << 8)
+                      | (off & 0xFC);
+    if (!RwPortOut32(0xCF8, addr)) return 0;
+    return RwPortIn32(0xCFC, val);
+}
+
+static int PciWrite32(unsigned char bus, unsigned char dev, unsigned char fn,
+                      unsigned char off, unsigned int val)
+{
+    unsigned int addr = 0x80000000u | ((unsigned int)bus << 16)
+                      | ((unsigned int)(dev & 0x1F) << 11) | ((unsigned int)(fn & 7) << 8)
+                      | (off & 0xFC);
+    if (!RwPortOut32(0xCF8, addr)) return 0;
+    return RwPortOut32(0xCFC, val);
+}
+
 /* ---------------- SuperIO 配置口（只用于认芯片 + 取 base） ---------------- */
 
 static unsigned char CfgRead(unsigned char reg)
 {
     unsigned char v = 0;
-    RwWrRd(g_idx, reg, g_dat, &v);
+    RwPortOut(g_idx, reg);            /* 只写索引 —— 不再顺带写 0 到数据口 */
+    RwPortIn(g_dat, &v);
     return v;
 }
 
-/* ★ 2026-11-29：**两对配置端口都试**（用户实测 PANSHI Z370-ITX：0x4E 读出 0xFF/0xFF）。
- *   LPC SuperIO 的配置口只有两套：0x4E/0x4F（多数 Nuvoton）与 0x2E/0x2F（多数 ITE，
- *   也有 Nuvoton 板子接线走这对）。原来写死 0x4E ⇒ 另一套的板子整块 SIO 读不到，
- *   表现就是"chipId 0xFF"（不是芯片不支持，是**端口没对上**）。
- *   顺序：先 0x4E（原行为不变），不行再 0x2E；读到 0xFF/0x00 视为该对无器件。 */
+static void CfgWrite(unsigned char reg, unsigned char val)
+{
+    RwPortOut(g_idx, reg);
+    RwPortOut(g_dat, val);
+}
+
+/* ---------------- 进门序列（按厂商不同） ---------------- */
+
+/* ★ 2026-11-30：**两家的进门序列不一样，必须分别试**：
+ *     Nuvoton / Winbond / Fintek：往 index 口写两次 0x87；
+ *     IT87xx                  ：写 0x87 / 0x01 / 0x55 / 0xAA 四拍（LHM IT87XX 的 Enter）。
+ *   原来只写两次 0x87 就去读 0x20/0x21 —— 万一芯片是"先解开才给读"的（ITE 家族），
+ *   读回 0xFF/0xFF 就被判成"这对端口没有器件"，下面那段 ITE 识别（IteIdentify）
+ *   永远走不到。四拍对另外三家无副作用：第一拍 0x87 已进配置模式，后三拍只是把
+ *   索引寄存器挪到 0xAA，紧接着 CfgRead 会重新写索引 ✓ */
+static void SioEnterIte(void)
+{
+    /* ★ 2026-11-30（照 LHM LpcPort.IT87Enter 逐字）：四拍的**最后一拍看端口**——
+     *   0x2E 是 0x55、0x4E 才是 0xAA。原来一律写 0xAA，0x2E 上的 ITE 可能进不去 ✓ */
+    RwPortOut(g_idx, 0x87);
+    RwPortOut(g_idx, 0x01);
+    RwPortOut(g_idx, 0x55);
+    RwPortOut(g_idx, (unsigned char)(g_idx == 0x4E ? 0xAA : 0x55));
+}
+
+static void SioEnterStd(void)
+{
+    int k;
+    for (k = 0; k < 2; k++) RwPortOut(g_idx, 0x87);
+}
+
+static void SioExit(void)
+{
+    /* ★ 2026-11-30（照 LHM LpcPort.IT87Exit 逐字）：
+     *   · ITE 的退出是"选寄存器 0x02，再往数据口写 0x02"两拍（原来只写了前一半）；
+     *   · **0x4E 上的 ITE 不能退**（那是第二颗 SIO，退了会影响主板本身的监控）；
+     *   · 0xAA 是 Nuvoton / Winbond / Fintek 的退出，对 ITE 只是普通索引写、无害 ✓ */
+    if (g_unlock && g_idx != 0x4E) {
+        RwPortOut(g_idx, 0x02);
+        RwPortOut(g_dat, 0x02);
+    }
+    RwPortOut(g_idx, 0xAA);
+}
+
+/* ---------------- LPC 译码窗口（PCH 的 Generic I/O Range） ---------------- */
+
+/* ★ 2026-11-30：**HUANANZHI B75 芯片读不到的真正原因** ——
+ *   驱动可用（CMOS / KBC 端口都读得到），但 0x2E/0x4E 两对配置口一律 0xFF。
+ *   读 D31:F0 配置空间发现：LPC 桥只开了一个通用译码窗口（0x84 = base 0x0A00，
+ *   覆盖 0x0A00-0x0A3F 的 SIO 硬件监控块），**配置口 0x2E/0x4E 没有任何窗口覆盖**
+ *   ⇒ 这两个地址的 I/O 周期根本不会转发到 LPC 总线，PCH 直接回 0xFF
+ *   （BIOS 开机时用它，进系统前把窗口关了；便宜板子常见做法）。
+ *   修法：探测不到时，在 GEN2/GEN3/GEN4 里挑一个**空闲**槽位配一个最小窗口，
+ *   只覆盖这对配置口，不动 BIOS 已经在用的 GEN1。实测配好后同一个 0x4E 立刻
+ *   读出 chipId 0x87（ITE 家族）✓
+ *
+ *   寄存器格式（PCH D31:F0）：bit0 = 使能，bits 15:1 = 基址（2 字节对齐），
+ *   bits 27:16 = 长度字段。GEN1 实例 0x003C0A01 = base 0x0A00 + 长度 0x3C
+ *   ⇒ 0x40 字节，正好对上 ACPI 声明的 0x0A00-0x0A3F，故长度 = 字段 + 4；
+ *   只要覆盖 2 字节时填 0 即可。 */
+static int SioRangeCovers(unsigned int v, unsigned short port)
+{
+    unsigned int b, sz;
+    if (!(v & 1)) return 0;
+    b  = v & 0xFFFEu;
+    sz = (((v >> 16) & 0xFFFu) + 4u) & 0xFFFFu;
+    return (unsigned int)port >= b && (unsigned int)port < b + sz;
+}
+
+static int SioEnsureDecode(unsigned short port)
+{
+    /* GEN3(0x8C) / GEN4(0x90) / GEN2(0x88)：GEN1(0x84) 是 BIOS 自己在用的，绝不碰 */
+    static const unsigned char gens[3] = { 0x8C, 0x90, 0x88 };
+    unsigned int v = 0, i;
+
+    /* ★ 安全闸门：只对 Intel 的 LPC 桥（8086:…，class 0601）动这几个寄存器 ——
+     *   别的平台（AMD 等）D31:F0:0x88 是**别的功能**，盲写会改坏硬件配置 ✓ */
+    if (!PciRead32(0, 31, 0, 0x00, &v)) return -1;
+    if ((v & 0xFFFFu) != 0x8086u) return -1;
+    if (!PciRead32(0, 31, 0, 0x08, &v)) return -1;
+    if (((v >> 8) & 0xFFFFFFu) != 0x060100u) return -1;
+
+    for (i = 0; i < 3; i++) {
+        if (!PciRead32(0, 31, 0, gens[i], &v)) return -1;
+        if (SioRangeCovers(v, port)) return 0;              /* 已被别的窗口覆盖，不用动 */
+        if (v & 1) continue;                                /* 这个槽位被占，换下一个 */
+        if (!PciWrite32(0, 31, 0, gens[i], ((unsigned int)port & 0xFFFEu) | 1u)) return -1;
+        v = 0;
+        if (!PciRead32(0, 31, 0, gens[i], &v)) return -1;
+        if ((v & 1) && ((v & 0xFFFEu) == ((unsigned int)port & 0xFFFEu))) return 0;
+    }
+    return -1;
+}
+
+/* ★ 2026-11-30（照 LHM LpcIO.DetectIT87 的顺序）：**先裸读，再进门** ——
+ *   有的 ITE 芯片（IT8792 这类）如果已经处于配置态，再写一次进门序列会把
+ *   自己的 chipId 报成 0x8883（LHM 注释里明确写着的坑）。所以：
+ *   ① 先直接读 0x20/0x21，读到有效值就当它已经在配置态，不再写任何魔数；
+ *   ② 否则按 ITE 四拍进门再读；
+ *   ③ 还不行再按"两次 0x87"进门（Nuvoton / Winbond / Fintek）。
+ *   返回 1 = 读到有效 id（config 模式保持打开），0 = 这对端口没有器件 ✓ */
+static int SioTryPair(unsigned short idx, unsigned short dat, unsigned char *id, unsigned char *rev)
+{
+    unsigned char a, b;
+    g_idx = idx;
+    g_dat = dat;
+
+    a = CfgRead(0x20); b = CfgRead(0x21);
+    if (a != 0xFF && a != 0x00) { g_unlock = 0; *id = a; *rev = b; return 1; }
+
+    SioEnterIte();
+    a = CfgRead(0x20); b = CfgRead(0x21);
+    if (a != 0xFF && a != 0x00) { g_unlock = 1; *id = a; *rev = b; return 1; }
+    SioEnterStd();
+    a = CfgRead(0x20); b = CfgRead(0x21);
+    if (a != 0xFF && a != 0x00) { g_unlock = 0; *id = a; *rev = b; return 1; }
+    SioExit();
+    return 0;
+}
+
+/* ★ 2026-11-30（照 LHM LpcIO）：**基址读两次要比对 + 合法性校验** ——
+ *   `addr >= 0x100 && (addr & 0xF007) == 0`（低 3 位为 0、bit4-11 全 0）。
+ *   只读一次就信，会把总线浮空的 0x00FF / 0xFFFF 之类当成有效基址，
+ *   后面一路读出垃圾温度和转速 ✓ 返回 0 = 无效。 */
+static unsigned short SioReadBasePair(void)
+{
+    unsigned char h1, l1, h2, l2;
+    unsigned short a, b;
+    h1 = CfgRead(0x60); l1 = CfgRead(0x61);
+    h2 = CfgRead(0x60); l2 = CfgRead(0x61);
+    a = (unsigned short)(((unsigned short)h1 << 8) | l1);
+    b = (unsigned short)(((unsigned short)h2 << 8) | l2);
+    if (a != b) return 0;
+    if (a < 0x100 || (a & 0xF007) != 0) return 0;
+    return a;
+}
+
+/* ★ 2026-11-29：**两对配置端口都试**（PANSHI Z370-ITX：0x4E 读出 0xFF/0xFF）。
+ *   LPC SuperIO 的配置口只有两套：0x4E/0x4F 与 0x2E/0x2F。
+ *   顺序：先 0x4E，不行再 0x2E；读到 0xFF/0x00 视为该对无器件。
+ *   ★ 2026-11-30：两对都读不到时，逐对开 LPC 译码窗口（见 SioEnsureDecode）再试
+ *   —— 只在"确实读不到"时才碰 PCI 配置空间，别的机器行为完全不变 ✓ */
 static int SioProbe(void)
 {
-    unsigned char v = 0, id = 0, rev = 0, en, hi, lo;
+    unsigned char id = 0, rev = 0, en, hi, lo;
     unsigned short base = 0;
-    int i, k, p;
+    int i, p, found = 0;
     static const unsigned short pairs[2][2] = { { 0x4E, 0x4F }, { 0x2E, 0x2F } };
 
     if (!RwOpen()) return -1;
 
-    for (p = 0; p < 2; p++) {
-        g_idx = pairs[p][0];
-        g_dat = pairs[p][1];
-        for (k = 0; k < 2; k++) RwWrRd(g_idx, 0x87, g_dat, &v);   /* 进配置模式 */
-        id  = CfgRead(0x20);
-        rev = CfgRead(0x21);
-        if (id != 0xFF && id != 0x00) break;                      /* 这对端口有器件 ✓ */
-        RwWrRd(g_idx, 0xAA, g_dat, &v);                           /* 退出，换下一对 */
+    /* 第一轮：什么都不改，直接试两对配置口（绝大多数机器在这里就成功了） */
+    for (p = 0; p < 2 && !found; p++) {
+        if (SioTryPair(pairs[p][0], pairs[p][1], &id, &rev)) found = 1;
     }
-    if (p >= 2) {
-        /* 两对端口都没响应：多半不是 SIO 问题，而是 RwDrv 的端口通道没生效 */
-        g_raw_id = 0xFF; g_raw_rev = 0xFF; g_raw_port = 0;
+    /* 第二轮：都读不到 ⇒ 逐对开 LPC 译码窗口再试（开一个试一个，成功就停，
+     *   不会给用不上的那套端口留多余窗口） */
+    for (p = 0; p < 2 && !found; p++) {
+        if (SioEnsureDecode(pairs[p][0]) != 0) continue;
+        if (SioTryPair(pairs[p][0], pairs[p][1], &id, &rev)) found = 1;
+    }
+    if (!found) {
+        /* 两对端口都没响应：不是"芯片不支持"，是端口层面根本没器件/译码没开。
+         * ★ 2026-11-30：**不能再报 ok=true + chipId 0xFF**（文档契约是
+         *   "ok=false ⇒ 两对配置端口都没响应"；原来塞 0xFF 让界面说"尚未支持"，
+         *   把"读不到"错报成"芯片没支持"，误导排查）。这里留 0 并单独标出 stage 6。 */
+        g_raw_id = 0; g_raw_rev = 0; g_raw_port = 0;
+        if (g_rw_stage == 1) { g_rw_stage = 6; g_rw_err = 0; }  /* 驱动可用但端口无响应 */
         return -1;
     }
 
@@ -489,16 +761,17 @@ static int SioProbe(void)
     g_raw_id   = id;
     g_raw_rev  = rev;
     g_raw_port = g_idx;
+    /* ★ 2026-11-30：芯片标识在这里就填好 —— 原来只有 Nuvoton 分支末尾会填 g_chip/g_rev，
+     *   ITE / Winbond / Fintek 认到芯片后 sioInfo() 仍报 chipId=0（界面显示不出来）✓ */
+    g_chip = id;
+    g_rev  = rev;
 
     g_model = SioIdentify(id, rev);
     if (g_model == M_UNKNOWN) {
         /* ★ 2026-11-29：不是 Nuvoton ⇒ 试 ITE（id 是 16 位字：0x20 高 + 0x21 低，
          *   HWM 逻辑设备 LDN 0x04）。进门序列按 LHM 的 IT87Enter：0x87/0x01/0x55/0xAA ✓ */
         unsigned short idw;
-        RwWrRd(g_idx, 0x87, g_dat, &v);
-        RwWrRd(g_idx, 0x01, g_dat, &v);
-        RwWrRd(g_idx, 0x55, g_dat, &v);
-        RwWrRd(g_idx, 0xAA, g_dat, &v);
+        if (g_unlock) SioEnterIte(); else SioEnterStd();
         id  = CfgRead(0x20);
         rev = CfgRead(0x21);
         idw = (unsigned short)(((unsigned int)id << 8) | rev);
@@ -511,22 +784,19 @@ static int SioProbe(void)
             g_ite16bit = (g_iteModel != MI_8705 || g_iteVer >= 3)
                       && (g_iteModel != MI_8712 || g_iteVer >= 8);
             g_raw_id = id; g_raw_rev = rev; g_raw_port = g_idx;
-            RwWrRd(g_idx, SIO_LDN, g_dat, &v);
-            RwWrRd(g_idx, 0x04, g_dat, &v);                 /* IT87_ENVIRONMENT_CONTROLLER_LDN */
-            hi = CfgRead(0x60);
-            lo = CfgRead(0x61);
-            RwWrRd(g_idx, 0xAA, g_dat, &v);
-            if ((hi || lo) && hi != 0xFF) {
-                g_base = (unsigned short)((hi << 8) | lo);
+            CfgWrite(SIO_LDN, 0x04);                        /* IT87_ENVIRONMENT_CONTROLLER_LDN */
+            base = SioReadBasePair();
+            SioExit();
+            if (base) {
+                g_base = base;
                 g_banked = 0;
                 return 0;
             }
         }
-        RwWrRd(g_idx, 0xAA, g_dat, &v);                     /* 退出 */
+        SioExit();                                          /* 退出 */
         /* ★ 2026-11-29：再试 Winbond —— 它的厂商 id 很独特（0x5CA3），先认了再谈寄存器 */
-        for (k = 0; k < 2; k++) RwWrRd(g_idx, 0x87, g_dat, &v);
-        RwWrRd(g_idx, SIO_LDN, g_dat, &v);
-        RwWrRd(g_idx, SIO_LDN_HWM, g_dat, &v);
+        SioEnterStd();
+        CfgWrite(SIO_LDN, SIO_LDN_HWM);
         hi = CfgRead(0x60);
         lo = CfgRead(0x61);
         if (hi != 0xFF && (hi || lo)) {
@@ -537,57 +807,53 @@ static int SioProbe(void)
                 g_vendor = 2;
                 g_model = WbIdentify(id, rev);
                 g_raw_id = id; g_raw_rev = rev; g_raw_port = g_idx;
-                RwWrRd(g_idx, 0xAA, g_dat, &v);
+                SioExit();
                 WbSetupPeci(g_model);
                 return 0;
             }
         }
-        RwWrRd(g_idx, 0xAA, g_dat, &v);
+        SioExit();
         /* ★ 2026-11-29：最后试 Fintek（(id,rev) 组合辨识） */
-        for (k = 0; k < 2; k++) RwWrRd(g_idx, 0x87, g_dat, &v);
+        SioEnterStd();
         id  = CfgRead(0x20);
         rev = CfgRead(0x21);
         g_fintekModel = FintekIdentify(id, rev);
         if (g_fintekModel != MI_UNKNOWN) {
             FnProfile(g_fintekModel);
-            RwWrRd(g_idx, SIO_LDN, g_dat, &v);
-            RwWrRd(g_idx, SIO_LDN_HWM, g_dat, &v);
-            hi = CfgRead(0x60);
-            lo = CfgRead(0x61);
-            RwWrRd(g_idx, 0xAA, g_dat, &v);
-            if (hi != 0xFF && (hi || lo)) {
-                g_base   = (unsigned short)((hi << 8) | lo);
+            CfgWrite(SIO_LDN, SIO_LDN_HWM);
+            base = SioReadBasePair();
+            SioExit();
+            if (base) {
+                g_base   = base;
                 g_vendor = 3;
                 g_model  = g_fintekModel;
                 g_raw_id = id; g_raw_rev = rev; g_raw_port = g_idx;
                 return 0;
             }
         }
-        RwWrRd(g_idx, 0xAA, g_dat, &v);
+        SioExit();
         return -1;
     }
 
     /* 取 HWM 逻辑设备基址；本机实测所有 LDN 的 0x60/0x61 都是 0x0A20 */
-    RwWrRd(g_idx, SIO_LDN, g_dat, &v);
-    RwWrRd(g_idx, SIO_LDN_HWM, g_dat, &v);
+    CfgWrite(SIO_LDN, SIO_LDN_HWM);
     en = CfgRead(0x30);
-    hi = CfgRead(0x60);
-    lo = CfgRead(0x61);
-    if ((hi || lo) && hi != 0xFF)
-        base = (unsigned short)((hi << 8) | lo);
+    base = SioReadBasePair();
 
     if (!base) {                              /* 回退：扫 enabled LDN 的基址 */
         for (i = 0; i < 0x10; i++) {
-            RwWrRd(g_idx, SIO_LDN, g_dat, &v);
-            RwWrRd(g_idx, (unsigned char)i, g_dat, &v);
+            CfgWrite(SIO_LDN, (unsigned char)i);
             en = CfgRead(0x30);
-            hi = CfgRead(0x60);
-            lo = CfgRead(0x61);
-            if (en == 0x01 && (hi || lo) && hi != 0xFF) { base = (unsigned short)((hi << 8) | lo); break; }
+            if (en != 0x01) continue;
+            base = SioReadBasePair();
+            if (base) break;
         }
     }
 
-    RwWrRd(g_idx, 0xAA, g_dat, &v);                               /* 退出配置模式 */
+    /* ★ 2026-11-30：NCT679x 的 HWM I/O 空间锁（LDN 0x0B 还在选中状态） */
+    if (base) SioNuvotonUnlock(g_model);
+
+    SioExit();                                                    /* 退出配置模式 */
 
     if (!base) return -1;
 
@@ -597,6 +863,24 @@ static int SioProbe(void)
     g_banked = IsEcModel(g_model) ? 0 : 1;
     SioProfile(g_model);
     return 0;
+}
+
+/* ★ 2026-11-30（照 LHM LpcPort.NuvotonDisableIOSpaceLock / Linux nct6775）：
+ *   NCT679x 这颗 HWM 的 I/O 空间有个"锁"，被 BIOS 锁上后寄存器读出来是 0xFF/垃圾
+ *   （现象跟"配置口没译码"很像，但芯片 id 是读得到的）。解锁 = 清 LDN 0x0B 的
+ *   寄存器 0x28 的 bit4。**只在 base 校验通过后做**，且只对这 11 个型号 ✓ */
+static void SioNuvotonUnlock(int model)
+{
+    unsigned char opt;
+    switch (model) {
+    case M_6791: case M_6792: case M_6792A: case M_6793: case M_6795:
+    case M_6796: case M_6796R: case M_6797: case M_6798: case M_6799: case M_6701:
+        break;
+    default:
+        return;
+    }
+    opt = CfgRead(0x28);
+    if (opt & 0x10) CfgWrite(0x28, (unsigned char)(opt & ~0x10));
 }
 
 /* ---------------- EC 空间读（NCT6683D/6686D/6687D） ---------------- */
@@ -612,11 +896,11 @@ static int BankedRead(unsigned short addr, unsigned char *out)
 {
     unsigned char bank = (unsigned char)(addr >> 8);
     unsigned char reg  = (unsigned char)(addr & 0xFF);
-    unsigned char tmp  = 0;
 
-    if (!RwWrRd((unsigned short)(g_base + 0x05), 0x4E, (unsigned short)(g_base + 0x06), &tmp)) return 0;
-    if (!RwWrRd((unsigned short)(g_base + 0x06), bank, (unsigned short)(g_base + 0x06), &tmp)) return 0;
-    return RwWrRd((unsigned short)(g_base + 0x05), reg, (unsigned short)(g_base + 0x06), out);
+    if (!RwPortOut((unsigned short)(g_base + 0x05), 0x4E)) return 0;
+    if (!RwPortOut((unsigned short)(g_base + 0x06), bank)) return 0;
+    if (!RwPortOut((unsigned short)(g_base + 0x05), reg)) return 0;
+    return RwPortIn((unsigned short)(g_base + 0x06), out);
 }
 
 /* ★ 2026-11-29：EC 空间**写**（LHM 用它在 668x 上"使能 SIO 电压"：0x1BB..0x1BF ← 0x61..0x65）
@@ -661,8 +945,8 @@ static int EcRead(unsigned char page, unsigned char index, unsigned char *out)
 
     if (!RwWrRd((unsigned short)(g_base + 0x04), page,
                 (unsigned short)(g_base + 0x04), &access)) return 0;
-    if (!RwWrRd((unsigned short)(g_base + 0x05), index,
-                (unsigned short)(g_base + 0x06), out)) return 0;
+    if (!RwPortOut((unsigned short)(g_base + 0x05), index)) return 0;
+    if (!RwPortIn((unsigned short)(g_base + 0x06), out)) return 0;
     RwWrRd((unsigned short)(g_base + 0x04), 0xFF, (unsigned short)(g_base + 0x04), &access);
     return 1;
 }
@@ -738,6 +1022,136 @@ static void SioSetupVolt(void)
     }
 }
 
+/* ---- ★ 2026-11-30：主板级表（LHM 生成）查询 ---- */
+
+/* 我们自己的型号编号 → LHM 的 Chip 枚举名（只覆盖本模块支持的型号） */
+static const char *SioLhmChipName(void)
+{
+    if (g_vendor == 1) {
+        switch (g_iteModel) {
+        case MI_8613: return "IT8613E";
+        case MI_8620: return "IT8620E";
+        case MI_8625: return "IT8625E";
+        case MI_8628: return "IT8628E";
+        case MI_8631: return "IT8631E";
+        case MI_8638: return "IT8638E";
+        case MI_8655: return "IT8655E";
+        case MI_8665: return "IT8665E";
+        case MI_8686: return "IT8686E";
+        case MI_8688: return "IT8688E";
+        case MI_8689: return "IT8689E";
+        case MI_8695: return "IT87952E";
+        case MI_8696: return "IT8696E";
+        case MI_8705: return "IT8705F";
+        case MI_8712: return "IT8712F";
+        case MI_8716: return "IT8716F";
+        case MI_8718: return "IT8718F";
+        case MI_8720: return "IT8720F";
+        case MI_8721: return "IT8721F";
+        case MI_8726: return "IT8726F";
+        case MI_8728: return "IT8728F";
+        case MI_8733: return "IT8792E";
+        case MI_8771: return "IT8771E";
+        case MI_8772: return "IT8772E";
+        case MI_8790: return "IT8790E";
+        case MI_8792: return "IT8792E";
+        default: return 0;
+        }
+    }
+    if (g_vendor == 3) {
+        switch (g_fintekModel) {
+        case MI_F71858:  return "F71858";
+        case MI_F71882:  return "F71882";
+        case MI_F71862:  return "F71862";
+        case MI_F71889F: return "F71889F";
+        case MI_F71869:  return "F71869";
+        case MI_F71808E: return "F71808E";
+        case MI_F71889ED: return "F71889ED";
+        case MI_F71889AD: return "F71889AD";
+        case MI_F71869A: return "F71869A";
+        case MI_F71878AD: return "F71878AD";
+        case MI_F71811:  return "F71811";
+        default: return 0;
+        }
+    }
+    if (g_vendor == 2) {
+        switch (g_model) {
+        case MI_W83627DHG:  return "W83627DHG";
+        case MI_W83667HG:   return "W83667HG";
+        case MI_W83627DHGP: return "W83627DHGP";
+        case MI_W83667HGB:  return "W83667HGB";
+        case MI_W83627EHF:  return "W83627EHF";
+        case MI_W83627THF:  return "W83627THF";
+        case MI_W83627HF:   return "W83627HF";
+        case MI_W83687THF:  return "W83687THF";
+        default: return 0;
+        }
+    }
+    switch (g_model) {                          /* Nuvoton */
+    case M_610:   return "NCT610XD";
+    case M_6771:  return "NCT6771F";
+    case M_6776:  return "NCT6776F";
+    case M_6779:  return "NCT6779D";
+    case M_6791:  return "NCT6791D";
+    case M_6792:  return "NCT6792D";
+    case M_6792A: return "NCT6792DA";
+    case M_6793:  return "NCT6793D";
+    case M_6795:  return "NCT6795D";
+    case M_6796:  return "NCT6796D";
+    case M_6796R: return "NCT6796DR";
+    case M_6797:  return "NCT6797D";
+    case M_6798:  return "NCT6798D";
+    case M_6799:  return "NCT6799D";
+    case M_6701:  return "NCT6701D";
+    case M_6683:  return "NCT6683D";
+    case M_6686:  return "NCT6686D";
+    case M_6687:  return "NCT6687D";
+    default: return 0;
+    }
+}
+
+/* SMBIOS Type2 的主板厂商/型号（ASCII，LHM 就是拿这两个串查表） */
+static void SioLoadBoardId(void)
+{
+    HW_FW fw;
+    if (g_bdTried) return;
+    g_bdTried = 1;
+    ZeroMemory(&fw, sizeof(fw));
+    HwFwCollect(&fw);
+    WideCharToMultiByte(CP_ACP, 0, fw.bbMan, -1, g_bdMfr, (int)sizeof(g_bdMfr), 0, 0);
+    WideCharToMultiByte(CP_ACP, 0, fw.bbProd, -1, g_bdProd, (int)sizeof(g_bdProd), 0, 0);
+    if (!g_bdProd[0] || !g_bdMfr[0]) {          /* Type2 没填 ⇒ 退到 Type1（整机） */
+        WideCharToMultiByte(CP_ACP, 0, fw.sysMan, -1, g_bdMfr, (int)sizeof(g_bdMfr), 0, 0);
+        WideCharToMultiByte(CP_ACP, 0, fw.sysProd, -1, g_bdProd, (int)sizeof(g_bdProd), 0, 0);
+    }
+}
+
+static void SioResolveBoard(void)
+{
+    const char *chip = SioLhmChipName();
+    if (!chip || !*chip) return;
+    SioLoadBoardId();
+    g_board = HwLhmFindBoard(chip, g_bdMfr, g_bdProd);
+}
+
+static const HwLhmVolt *SioBoardVolt(int index)
+{
+    int i;
+    if (!g_board || !g_board->v) return 0;
+    for (i = 0; i < g_board->vn; i++)
+        if (g_board->v[i].idx == index) return &g_board->v[i];
+    return 0;
+}
+
+static const HwLhmChan *SioBoardChan(const HwLhmChan *arr, int n, int index)
+{
+    int i;
+    if (!arr) return 0;
+    for (i = 0; i < n; i++)
+        if (arr[i].idx == index) return &arr[i];
+    return 0;
+}
+
 static int SioInitOnce(void)
 {
     if (g_state) return g_state == 1 ? 0 : -1;
@@ -748,7 +1162,14 @@ static int SioInitOnce(void)
     Lock();
     if (g_state == 0) {
         g_state = (SioProbe() == 0) ? 1 : -1;
-        if (g_state == 1) SioSetupVolt();
+        if (g_state == 1) {
+            SioResolveBoard();
+            /* ★ 2026-11-30：硬件监控块本身也可能没被 LPC 译码覆盖（配置口是靠
+             *   SioEnsureDecode 现开的窗口）。只覆盖 base+4..base+7 这几个寄存器口，
+             *   不动 BIOS 的范围；已经覆盖时 SioEnsureDecode 直接返回 ✓ */
+            SioEnsureDecode((unsigned short)(g_base + 0x04));
+            SioSetupVolt();
+        }
     }
     Unlock();
     return g_state == 1 ? 0 : -1;
@@ -779,9 +1200,81 @@ int HwSioVoltCount(void)
 /* ★ 2026-11-29：电压通道名编号（EC 家族 1..14 对应 LHM 注释里的
  *   +12V / +5V / VCore / SIO / DRAM / CPU IO / CPU SA / SIO / +3.3V / VTT / VREF / VSB / AVSB / VBAT；
  *   其它厂商 LHM 没有权威名表 ⇒ 返回 0（界面只显示 Vn）✓ */
+/* ★ 2026-11-30：**通道名的字符串出口**（板级表用英文名，与 LHM 一致；不塞 UTF-8 进 DLL）
+ *   返回 0 = 查到了名字（写进 buf）；-1 = 没有（调用方显示 Vn / 序号）✓ */
+static int CopyName(const char *name, char *buf, int cch)
+{
+    int n = 0;
+    if (!name || !*name || !buf || cch <= 1) return -1;
+    while (name[n] && n < cch - 1) { buf[n] = name[n]; n++; }
+    buf[n] = 0;
+    return 0;
+}
+
+int HwSioVoltName(int index, char *buf, int cch)
+{
+    const HwLhmVolt *bv;
+    if (SioInitOnce() != 0) return -1;
+    bv = SioBoardVolt(index);
+    if (!bv || bv->hidden) return -1;
+    return CopyName(bv->name, buf, cch);
+}
+
+int HwSioTempName(int index, char *buf, int cch)
+{
+    const HwLhmChan *bc;
+    if (SioInitOnce() != 0) return -1;
+    if (!g_board) return -1;
+    bc = SioBoardChan(g_board->t, g_board->tn, index);
+    return bc ? CopyName(bc->name, buf, cch) : -1;
+}
+
+int HwSioFanName(int index, char *buf, int cch)
+{
+    const HwLhmChan *bc;
+    if (SioInitOnce() != 0) return -1;
+    if (!g_board) return -1;
+    bc = SioBoardChan(g_board->f, g_board->fn, index);
+    return bc ? CopyName(bc->name, buf, cch) : -1;
+}
+
+/* 诊断：这块板子有没有命中 LHM 的板级表（"ITE IT8772E @ Gigabyte/Z68XP-UD3R"）。
+ * 返回 0 = 命中（写 buf）；-1 = 没命中（buf 里给 "芯片@SMBIOS厂商/SMBIOS型号" 便于报问题） */
+int HwSioBoardMatch(char *buf, int cch)
+{
+    char tmp[192];
+    const char *chip;
+    int hit;
+    if (SioInitOnce() != 0) return -1;
+    chip = SioLhmChipName();
+    hit = g_board ? 0 : -1;
+    if (g_board && g_board->mfr && g_board->model)
+        _snprintf(tmp, sizeof(tmp), "%s @ %s/%s", chip ? chip : "?", g_board->mfr, g_board->model);
+    else
+        _snprintf(tmp, sizeof(tmp), "%s @ %s/%s（未命中 LHM 板级表）",
+                  chip ? chip : "?", g_bdMfr[0] ? g_bdMfr : "?", g_bdProd[0] ? g_bdProd : "?");
+    tmp[sizeof(tmp) - 1] = 0;
+    CopyName(tmp, buf, cch);
+    return hit;
+}
+
 int HwSioVoltNameId(int index)
 {
     (void)SioInitOnce();
+    if (g_vendor == 1) {
+        /* ★ 2026-11-30（照 LHM SuperIOHardware.cs 的 ITE 默认配置）：
+         *   15 = "+3V Standby"、16 = "CMOS Battery"。
+         *   ITE 的**逐通道名字是主板级的**（同一颗芯片在技嘉/华硕/微星板子上叫法完全不同），
+         *   芯片级只有这两个能通用：新家族（GetIteConfigurationsB/C 默认）index7 = +3VSB、
+         *   index8 = CMOS 电池；老家族（A：8705/8712/8716/8718/8720/8726）只有 index8 确定。
+         *   其余通道 LHM 默认就标成隐藏的 "Voltage #n"，这里返回 0 ⇒ 界面显示 Vn ✓ */
+        if (index < 0 || index >= g_voltN) return 0;
+        if (index == 8) return 16;
+        if (index == 7 && g_iteModel != MI_8705 && g_iteModel != MI_8712
+            && g_iteModel != MI_8716 && g_iteModel != MI_8718
+            && g_iteModel != MI_8720 && g_iteModel != MI_8726) return 15;
+        return 0;
+    }
     if (g_vendor != 0 || g_banked) return 0;
     if (index < 0 || index >= g_voltN) return 0;
     return index + 1;
@@ -826,6 +1319,17 @@ int HwSioVolt(int index, double *volts)
     }
     Unlock();
     *volts = (double)raw * (double)g_voltGain;
+    {   /* ★ 2026-11-30（照 LHM Voltage + SuperIOHardware）：板级表里有这条通道时，
+         *   按分压比换算 —— V = value + (value - Vf) * Ri / Rf。
+         *   没有分压的通道表里是 (0,1,0) ⇒ 原值不变。**这是 +12V 这类通道能读出
+         *   真值 12V 而不是 2V 的原因**（原来只乘芯片增益，读数看着"全是 1-2V"）✓ */
+        const HwLhmVolt *bv = SioBoardVolt(index);
+        if (bv && bv->rf != 0.0f) {
+            double v = *volts;
+            v = v + (v - (double)bv->vf) * ((double)bv->ri / (double)bv->rf);
+            if (v > -100.0 && v < 100.0) *volts = v;
+        }
+    }
     return 0;
 }
 
@@ -1014,13 +1518,37 @@ int HwSioFanSpeed(int index, int *rpm)
     }
 
     /* ★ 2026-11-29：ITE —— 16 位计数（低字节 + 扩展字节），RPM = 1.35e6 / (count*2)
-     *   寄存器表照 LHM IT87XX.cs：0x0D/0x0E/0x0F/0x80/0x82/0x4C + 0x18/0x19/0x1A/0x81/0x83/0x4D */
+     *   寄存器表照 LHM IT87XX.cs：0x0D/0x0E/0x0F/0x80/0x82/0x4C + 0x18/0x19/0x1A/0x81/0x83/0x4D
+     *   ★ 2026-11-30：IT8665E / IT8625E 的第 6 路换成 0x93/0x94（LHM 的 ALT 表） */
     if (g_vendor == 1) {
         static const unsigned char kLo[ITE_FAN_COUNT] = { 0x0D, 0x0E, 0x0F, 0x80, 0x82, 0x4C };
         static const unsigned char kHi[ITE_FAN_COUNT] = { 0x18, 0x19, 0x1A, 0x81, 0x83, 0x4D };
+        static const unsigned char kLoAlt[ITE_FAN_COUNT] = { 0x0D, 0x0E, 0x0F, 0x80, 0x82, 0x93 };
+        static const unsigned char kHiAlt[ITE_FAN_COUNT] = { 0x18, 0x19, 0x1A, 0x81, 0x83, 0x94 };
+        int alt6 = (g_iteModel == MI_8665 || g_iteModel == MI_8625);
         unsigned char l = 0, h = 0;
         int count;
         Lock();
+        /* ★ 2026-11-30（照 LHM）：FAN3/FAN4/FAN5 只有在 0x0C 的 bit4/bit5/bit2 置位时
+         *   才真的在跑 16 位计数；位为 0 的通道读出来是垃圾 ⇒ 报"不可用"而不是乱码 RPM。
+         *   IT8665E 的 FAN5 例外：模式位在 0x0B 的 bit3 ✓ */
+        if (g_ite16bit && index >= 3) {
+            unsigned char modes = 0;
+            int enabled;
+            if (!IteRead(0x0C, &modes)) { Unlock(); return -1; }
+            if (index == 5) {
+                if (g_iteModel == MI_8665) {
+                    unsigned char m2 = 0;
+                    if (!IteRead(0x0B, &m2)) { Unlock(); return -1; }
+                    enabled = (m2 & (1 << 3)) != 0;
+                } else {
+                    enabled = (modes & (1 << 2)) != 0;
+                }
+            } else {
+                enabled = (modes & (1 << (index + 1))) != 0;   /* index3 → bit4，index4 → bit5 */
+            }
+            if (!enabled) { Unlock(); return -1; }
+        }
         /* ★ 2026-11-29：老 ITE 没有 16 位计数（IT8705F < v3 / IT8712F < v8）⇒ 8 位 + 分频
          *   分频位在寄存器 0x0B，每路 3 位，只有前两路用（LHM 口径）✓ */
         if (!g_ite16bit) {
@@ -1037,8 +1565,8 @@ int HwSioFanSpeed(int index, int *rpm)
             *rpm = (int)(1350000.0 / ((double)l * (double)divisor) + 0.5);
             return 0;
         }
-        if (!IteRead(kLo[index], &l)) { Unlock(); return -1; }
-        if (!IteRead(kHi[index], &h)) { Unlock(); return -1; }
+        if (!IteRead(alt6 ? kLoAlt[index] : kLo[index], &l)) { Unlock(); return -1; }
+        if (!IteRead(alt6 ? kHiAlt[index] : kHi[index], &h)) { Unlock(); return -1; }
         Unlock();
         count = (int)l | ((int)h << 8);
         if (count <= 0x3F) return -1;                       /* 无信号 / 未接 */

@@ -97,8 +97,15 @@ int  HwSioBoardTempCount(void);
 /* ★ 2026-11-29：电压通道（寄存器/增益照 LHM；EC 家族暂不支持 ⇒ 0） */
 int  HwSioVoltCount(void);
 int  HwSioVolt(int index, double *volts);
-/* ★ 2026-11-29：电压通道名编号（EC 家族 1..14；其它厂商 0 = 无名字） */
+/* ★ 2026-11-29：电压通道名编号（EC 家族 1..14；★ 2026-11-30：ITE 家族 15=+3VSB / 16=CMOS 电池；
+ *   其它通道/厂商 0 = 无名字，界面显示 Vn）。板级表命中时以字符串接口为准 */
 int  HwSioVoltNameId(int index);
+/* ★ 2026-11-30：板级表（LHM 生成）给的通道名 —— 0 = 查到了，-1 = 没有 */
+int  HwSioVoltName(int index, char *buf, int cch);
+int  HwSioTempName(int index, char *buf, int cch);
+int  HwSioFanName(int index, char *buf, int cch);
+/* ★ 2026-11-30：诊断 —— 0 = 命中 LHM 板级表，-1 = 未命中（buf 里给"芯片@厂商/型号"） */
+int  HwSioBoardMatch(char *buf, int cch);
 /* 通道名编号（1..7 = PECI_0/CPUTIN/SYSTIN/AUXTIN0-3；0 = 未知），见 hw_sio.c */
 int  HwSioTempNameId(int index);
 /* 型号编号（M_* 枚举，0=未知）—— 界面显示型号名用（id/rev 已由模块判定过） */
@@ -108,10 +115,41 @@ int  HwSioFanCount(void);
 int  HwSioFanSpeed(int index, int *rpm);
 int  HwSioChipId(unsigned int *chipId, unsigned int *revision, unsigned int *basePort);
 /* ★ 2026-11-29：诊断 —— 芯片不在白名单时也能拿到原始 id/rev，以及**实际响应的配置口**
- *   （0x4E 或 0x2E；0 = 两对端口都没响应 ⇒ RwDrv 端口通道没生效） */
+ *   （0x4E 或 0x2E）；返回 -1 = 两对端口都没响应（含补过 LPC 译码窗口之后） */
 int  HwSioRawInfo(unsigned int *chipId, unsigned int *revision, unsigned int *cfgPort);
+/* ============================================================================
+ * 主板级传感器表（★ 2026-11-30，由 gen_lhm_boards.py 从 LibreHardwareMonitor 生成）
+ * ----------------------------------------------------------------------------
+ * 为什么需要：Super I/O 的通道含义和电压分压比是 **主板厂商 × 主板型号** 级的
+ *   —— 同一颗 IT8772E，技嘉板 index7 是 +3VSB，华硕板可能是别的。芯片级只能给出
+ *   "原始读数"，只有查板级表才能显示正确的名字和电压值（LHM 的 3000+ 行表就是干这个的）。
+ * ========================================================================== */
+typedef struct {
+    const char *name;        /* 通道名（UTF-8 英文，与 LHM 一致） */
+    unsigned char idx;       /* 芯片通道号 */
+    float ri, rf, vf;        /* 分压比：V = value + (value - vf) * ri / rf */
+    unsigned char hidden;    /* 1 = LHM 自己也标记为"不展示"（我们按无名处理） */
+} HwLhmVolt;
+
+typedef struct { const char *name; unsigned char idx; } HwLhmChan;
+
+typedef struct {
+    const char *chip;        /* LHM 的 Chip 枚举名，如 "IT8772E" / "NCT6791D" */
+    const char *mfr;         /* LHM 的 Manufacturer 枚举名；0 = 任意厂商 */
+    const char *model;       /* LHM 的 Model 枚举名；0 = 该厂商任意型号 */
+    const HwLhmVolt *v; unsigned char vn;
+    const HwLhmChan *t; unsigned char tn;
+    const HwLhmChan *f; unsigned char fn;
+} HwLhmBoard;
+
+typedef struct { const char *pat; unsigned char mode; short id; } HwLhmPat;  /* mode: 0=StartsWith 1=Equals 2=Contains */
+
+/* chipName 用 LHM 的 Chip 名；smbiosMfr/Prod = SMBIOS Type2 的厂商/型号原始串。
+ * 返回 0 = 这颗芯片在表里没有匹配这块板子的条目（走芯片级默认）✓ */
+const HwLhmBoard *HwLhmFindBoard(const char *chipName, const char *smbiosMfr, const char *smbiosProd);
+
 /* ★ 2026-11-29：驱动装载诊断（0=未尝试 1=已打开 2=CreateFile 失败 3=装服务失败
- *   4=装好但设备开不了 5=IOCTL 失败）；sysErr = 那一步的 Win32 错误码 */
+ *   4=装好但设备开不了 5=IOCTL 失败 6=驱动可用但配置口无响应）；sysErr = 那一步的错误码 */
 int  HwSioDrvDiag(unsigned int *stage, unsigned int *sysErr);
 
 /* 驱动自动装载（hw_drvload.c）：仿图吧工具，就地 CreateService + StartService */

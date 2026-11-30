@@ -180,17 +180,30 @@ HWAPI int WINAPI HWCORE_GetBoardTemp(int index, double *celsius);
 /* ★ 2026-11-29：SIO 电压通道（各家寄存器/增益照 LHM；EC 家族暂不支持 ⇒ count = 0） */
 HWAPI int WINAPI HWCORE_GetSioVoltCount(int *count);
 HWAPI int WINAPI HWCORE_GetSioVolt(int index, double *volts);
-/* ★ 2026-11-29：电压通道名编号（EC 家族 1..14；其它厂商 0 = 无名字，界面显示 Vn） */
+/* ★ 2026-11-29：电压通道名编号（EC 家族 1..14；★ 2026-11-30：ITE 家族 15=+3VSB、16=CMOS 电池；
+ *   其它通道/厂商 0 = 无名字，界面显示 Vn）。板级表命中时以 GetSioVoltName 的字符串为准 */
 HWAPI int WINAPI HWCORE_GetSioVoltNameId(int index);
+/* ★ 2026-11-30：**主板级通道名**（数据来自 LHM 生成的板级表，见 README）
+ *   0 = 写入了名字；-1 = 这块板子/这颗芯片没有该通道的名字（调用方显示 Vn / 序号） */
+HWAPI int WINAPI HWCORE_GetSioVoltName(int index, char *buf, int cch);
+HWAPI int WINAPI HWCORE_GetSioTempName(int index, char *buf, int cch);
+HWAPI int WINAPI HWCORE_GetSioFanName(int index, char *buf, int cch);
+/* ★ 2026-11-30：诊断 —— 0 = 命中 LHM 板级表，-1 = 未命中；
+ *   buf 里给 "IT8772E @ Gigabyte/Z68XP-UD3R" 或 "IT8772E @ HUANANZHI/B75（未命中 LHM 板级表）" */
+HWAPI int WINAPI HWCORE_GetSioBoardMatch(char *buf, int cch);
 HWAPI int WINAPI HWCORE_GetSioFanCount(int *count);          /* 通常 16 */
 HWAPI int WINAPI HWCORE_GetSioFanSpeed(int index, int *rpm); /* 0 RPM = 未接/停转 */
 HWAPI int WINAPI HWCORE_GetSioInfo(int *chipId, int *revision, int *basePort);
 /* ★ 2026-11-29：诊断接口 —— 芯片**不在白名单**时也能拿到探测到的原始 id/rev，
- *   以及**实际响应的配置端口**（0x4E / 0x2E；0 = 两对都没响应 ⇒ RwDrv 端口通道没生效）。
- *   0 = 至少读到 SIO（支持与否看 GetSioInfo）；-1 = 端口全无响应 */
+ *   以及**实际响应的配置端口**（0x4E / 0x2E）。
+ *   0 = 至少读到 SIO（支持与否看 GetSioInfo）；-1 = 端口全无响应
+ *   ★ 2026-11-30：**契约修正** —— 端口全无响应时必须返回 -1（原来填 chipId=0xFF 还返回 0，
+ *   界面把"读不到"说成"芯片尚未支持"）。此时 stage 也会变成 6（见下） */
 HWAPI int WINAPI HWCORE_GetSioRawId(int *chipId, int *revision, int *cfgPort);
 /* ★ 2026-11-29：RwDrv 装载诊断 —— stage: 0=未尝试 1=已打开 2=CreateFile 失败
- *   3=装服务失败 4=装好但设备仍开不了 5=IOCTL 失败；sysErr = 对应 Win32 错误码 ✓ */
+ *   3=装服务失败 4=装好但设备仍开不了 5=IOCTL 失败
+ *   ★ 2026-11-30：6 = 驱动可用，但两对配置口（含补过 LPC 译码窗口之后）仍无响应；
+ *   sysErr = 对应 Win32 错误码 ✓ */
 HWAPI int WINAPI HWCORE_GetSioDrvDiag(int *stage, int *sysErr);
 /* 温度通道名编号：1=PECI_0 2=CPUTIN 3=SYSTIN 4..7=AUXTIN0..3；0=未知（EC 家族没有权威名表） */
 HWAPI int WINAPI HWCORE_GetSioTempNameId(int index);
