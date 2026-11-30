@@ -48,34 +48,52 @@ typedef struct _HW_ATA_PT_EX {
  *   拆出来是为了让"写入量"（log 0x90 的 Data Units Written）与温度/健康共用同一次 IOCTL ✓ */
 static BOOL QueryNvmeLogRaw(HANDLE h, BYTE *log, DWORD logLen)
 {
-    struct {
-        STORAGE_PROPERTY_QUERY          Query;
-        STORAGE_PROTOCOL_SPECIFIC_DATA Proto;
-    } in;
-    BYTE out[512 + sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR)];
-    ZeroMemory(&in, sizeof(in));
+    /* ★ 2026-11-30：**本机实测的两个坑**（原来一律返回 ERROR_INVALID_PARAMETER / 被 Version 判掉）：
+     *   ① 输入的 STORAGE_PROTOCOL_SPECIFIC_DATA 必须放在
+     *      FIELD_OFFSET(STORAGE_PROPERTY_QUERY, AdditionalParameters) = **8**，
+     *      也就是紧跟在 PropertyId/QueryType 之后；按"结构体末尾"（12）放会 87；
+     *   ② PropertyId 用 **StorageDeviceProtocolSpecificProperty**（对设备查），
+     *      用 StorageAdapterProtocolSpecificProperty 对 \\.\PhysicalDrive 也是 87；
+     *   ③ 返回描述符的 Version 字段本机是 48（= 描述符头长度），**不是 1**
+     *      ⇒ 不能按 "Version == 1" 校验，改成"偏移/长度自洽"校验 ✓
+     *   本机（aigo NVMe，Win10 21H2）实测：成功时返回 560 = 48(描述符头) + 512(log) ✓ */
+    BYTE in[128];
+    BYTE out[8 + sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA) + 512];
+    STORAGE_PROPERTY_QUERY *q;
+    STORAGE_PROTOCOL_SPECIFIC_DATA *psd;
+    STORAGE_PROTOCOL_DATA_DESCRIPTOR *d;
+    DWORD inLen, ret = 0;
+    DWORD dataOff;
+
+    ZeroMemory(in, sizeof(in));
     ZeroMemory(out, sizeof(out));
 
-    in.Query.PropertyId = StorageAdapterProtocolSpecificProperty;
-    in.Query.QueryType  = PropertyStandardQuery;
-    in.Proto.ProtocolType                = ProtocolTypeNvme;
-    in.Proto.DataType                    = NVMeDataTypeLogPage;
-    in.Proto.ProtocolDataRequestValue    = 0x02;   /* SMART / Health Information Log */
-    in.Proto.ProtocolDataRequestSubValue = 0;
-    in.Proto.ProtocolDataOffset          = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
-    in.Proto.ProtocolDataLength          = 512;
+    q = (STORAGE_PROPERTY_QUERY *)in;
+    q->PropertyId = StorageDeviceProtocolSpecificProperty;
+    q->QueryType  = PropertyStandardQuery;
+    psd = (STORAGE_PROTOCOL_SPECIFIC_DATA *)q->AdditionalParameters;
+    psd->ProtocolType                = ProtocolTypeNvme;
+    psd->DataType                    = NVMeDataTypeLogPage;
+    psd->ProtocolDataRequestValue    = 0x02;   /* SMART / Health Information Log */
+    psd->ProtocolDataRequestSubValue = 0;
+    psd->ProtocolDataOffset          = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
+    psd->ProtocolDataLength          = 512;
+    inLen = (DWORD)(FIELD_OFFSET(STORAGE_PROPERTY_QUERY, AdditionalParameters)
+                    + sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA));
 
-    DWORD ret = 0;
-    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &in, sizeof(in),
+    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, in, inLen,
                          out, sizeof(out), &ret, NULL))
         return FALSE;
 
-    STORAGE_PROTOCOL_DATA_DESCRIPTOR *d = (STORAGE_PROTOCOL_DATA_DESCRIPTOR *)out;
-    if (d->Version != 1 || d->ProtocolSpecificData.ProtocolDataOffset < sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA))
+    d = (STORAGE_PROTOCOL_DATA_DESCRIPTOR *)out;
+    if (d->ProtocolSpecificData.ProtocolDataOffset < sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA))
+        return FALSE;
+    dataOff = (DWORD)((BYTE *)&d->ProtocolSpecificData - out)
+            + d->ProtocolSpecificData.ProtocolDataOffset;
+    if (dataOff + 132 > ret || dataOff + 132 > sizeof(out))     /* 至少覆盖到 power-on hours */
         return FALSE;
 
-    memcpy(log, (BYTE *)&d->ProtocolSpecificData + d->ProtocolSpecificData.ProtocolDataOffset,
-           logLen < 512 ? logLen : 512);
+    memcpy(log, out + dataOff, logLen < 512 ? logLen : 512);
     return TRUE;
 }
 
@@ -148,8 +166,10 @@ int HwDevBattery(int *percent, int *onAc)
     return 0;
 }
 
-/* NVMe 累计写入量（GB）—— SMART log 偏移 0x90 起 16 字节小端，1 unit = 512,000 字节 ✓ */
+/* NVMe 累计写入量（GB）—— SMART log 偏移 **0x30**（Data Units Written）起 16 字节小端，
+ *   1 unit = 512,000 字节。★ 2026-11-30 修正：原来读 0x90（那是 Unsafe Shutdowns 计数）*/
 static HANDLE OpenDrive(int index);
+static BOOL AtaSmartCommand(HANDLE h, BYTE feature, BYTE *out512);
 
 int HwDevDiskWrittenGb(int index, double *gb)
 {
@@ -160,11 +180,20 @@ int HwDevDiskWrittenGb(int index, double *gb)
     if (!gb || index < 0) return -2;
     h = OpenDrive(index);
     if (h == INVALID_HANDLE_VALUE) return -1;
-    if (!QueryNvmeLogRaw(h, log, sizeof(log))) { CloseHandle(h); return -1; }
-    for (i = 15; i >= 0; i--) units = (units << 8) | (unsigned long long)log[0x90 + i];
+    if (QueryNvmeLogRaw(h, log, sizeof(log))) {
+        for (i = 15; i >= 0; i--) units = (units << 8) | (unsigned long long)log[0x30 + i];
+        CloseHandle(h);
+        *gb = (double)units * 512000.0 / 1e9;      /* 1 unit = 512,000 字节 */
+        return 0;
+    }
+    /* ★ 2026-11-30：NVMe 读不到就退到 ATA 属性 241（Total LBAs Written，单位 512 字节）*/
+    if (AtaSmartCommand(h, 0xD0, log) && HwParseAtaWrittenLba(log, 512, &units)) {
+        CloseHandle(h);
+        *gb = (double)units * 512.0 / 1e9;
+        return 0;
+    }
     CloseHandle(h);
-    *gb = (double)units * 512000.0 / 1e9;
-    return 0;
+    return -1;
 }
 
 /* ATA IDENTIFY DEVICE：word 217 == 1 表示非旋转介质（SSD） */
@@ -237,15 +266,18 @@ static int QueryStorageTemp(HANDLE h, int *crit)
 #define HW_SMART_CMD       0xB0
 #define HW_SMART_READ_DATA 0xD0
 
-static BOOL QueryAtaSmart(HANDLE h, int *tempC, int *poh, int *badAttrs)
+/* 发一条 SMART 命令：features 是子命令（0xD8 使能 / 0xD0 读属性），数据回 bBuffer */
+static BOOL AtaSmartCommand(HANDLE h, BYTE feature, BYTE *out512)
 {
     SENDCMDINPARAMS in;
     BYTE out[sizeof(SENDCMDOUTPARAMS) + 512];
     DWORD ret = 0;
+    SENDCMDOUTPARAMS *o;
+
     ZeroMemory(&in, sizeof(in));
     ZeroMemory(out, sizeof(out));
     in.cBufferSize = 512;
-    in.irDriveRegs.bFeaturesReg     = HW_SMART_READ_DATA;
+    in.irDriveRegs.bFeaturesReg     = feature;
     in.irDriveRegs.bSectorCountReg  = 1;
     in.irDriveRegs.bSectorNumberReg = 1;
     in.irDriveRegs.bCylLowReg       = 0x4F;
@@ -253,13 +285,25 @@ static BOOL QueryAtaSmart(HANDLE h, int *tempC, int *poh, int *badAttrs)
     in.irDriveRegs.bDriveHeadReg    = 0xA0;
     in.irDriveRegs.bCommandReg      = HW_SMART_CMD;
     in.bDriveNumber = 0;
+
     if (!DeviceIoControl(h, IOCTL_SMART_RECEIVE_DRIVE_DATA, &in, sizeof(in),
                          out, sizeof(out), &ret, NULL))
         return FALSE;
-    SENDCMDOUTPARAMS *o = (SENDCMDOUTPARAMS *)out;
+    o = (SENDCMDOUTPARAMS *)out;
     if (o->DriverStatus.bDriverError) return FALSE;
+    if (out512) memcpy(out512, o->bBuffer, 512);
+    return TRUE;
+}
 
-    if (!HwParseAtaSmart(o->bBuffer, 512, tempC, poh, badAttrs)) return FALSE;
+/* ★ 2026-11-30：**先发 SMART ENABLE OPERATIONS（0xD8）再读** ——
+ *   不少盘（本机 ST3250318AS 机械盘）出厂/被工具关过 SMART，直接 READ DATA 会
+ *   返回 DRIVERSTATUS 错误；OHM 的 WindowsSmart 也是先 EnableSmart 再 ReadSmartData ✓ */
+static BOOL QueryAtaSmart(HANDLE h, int *tempC, int *poh, int *badAttrs)
+{
+    BYTE blob[512];
+    AtaSmartCommand(h, 0xD8, NULL);          /* 使能失败也继续试读（有的盘本来就开着） */
+    if (!AtaSmartCommand(h, HW_SMART_READ_DATA, blob)) return FALSE;
+    if (!HwParseAtaSmart(blob, 512, tempC, poh, badAttrs)) return FALSE;
     return TRUE;
 }
 
@@ -830,7 +874,13 @@ int HwDevGpuLoad(int index, int *percent)
 static HANDLE OpenDrive(int index)
 {
     wchar_t path[64];
+    HANDLE h;
     swprintf(path, 64, L"%c%c%c%cPhysicalDrive%d", 92, 92, 46, 92, index);
+    /* ★ 2026-11-30：**SMART 的 IOCTL 要求句柄有写权限**（SMART_RCV_DRIVE_DATA 文档口径），
+     *   原来只用 GENERIC_READ ⇒ 机械盘的 SMART 一律读不到。先要读写权限，拿不到再退回只读 ✓ */
+    h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    NULL, OPEN_EXISTING, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) return h;
     return CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                        NULL, OPEN_EXISTING, 0, NULL);
 }
@@ -896,9 +946,9 @@ int HwDevDiskHealth(int index, int *healthPct, int *powerOnHours)
             return 0;
         }
     }
-    {   int at = -1, po = -1, bad = 0;
-        if (QueryAtaSmart(h, &at, &po, &bad)) {
-            if (healthPct)    *healthPct = (bad == 0) ? 100 : (bad < 4 ? 80 : 40);
+    {   int at = -1, po = -1, hp = 100;
+        if (QueryAtaSmart(h, &at, &po, &hp)) {
+            if (healthPct)    *healthPct = hp;      /* 关键属性最小 normalized 值（见 HwParseAtaSmart） */
             if (powerOnHours) *powerOnHours = po;
             CloseHandle(h);
             return 0;

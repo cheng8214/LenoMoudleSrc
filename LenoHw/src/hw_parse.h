@@ -23,6 +23,8 @@ int HwParseAtaSmart(const unsigned char *t, int cch, int *tempC, int *poh, int *
 
 /* NVMe SMART/Health 日志（512 字节）→ 温度(℃) / 健康百分比 / 通电小时 */
 int HwParseNvmeLog(const unsigned char *log, int cch, int *tempC, int *healthPct, int *poh);
+/* ★ 2026-11-30：ATA 累计写入量（属性 241，单位 512 字节）；0 = 表里没这个属性 */
+int HwParseAtaWrittenLba(const unsigned char *blob512, int cch, unsigned long long *lba);
 
 /* 温度描述符（SCSI/SMART 返回的 28 字节起）→ 温度(℃) / 临界温度(℃) */
 int HwParseTempDesc(const unsigned char *b, int cch, int *tempC, int *crit);
