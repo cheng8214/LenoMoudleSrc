@@ -211,7 +211,7 @@ static void hmac_calc(int alg, const uint8_t* key, size_t klen,
     if (klen > bl) { size_t t; hash_calc(alg, key, klen, k, &t); }
     else if (klen) memcpy(k, key, klen);
 
-    uint8_t ipad[128], opad[136];
+    uint8_t ipad[128], opad[192];   // opad 要能放下 bl(max 128) + 内层哈希(max 64)
     for (size_t i = 0; i < bl; i++) { ipad[i] = k[i] ^ 0x36; opad[i] = k[i] ^ 0x5C; }
     uint8_t* inner = (uint8_t*)malloc(bl + mlen);
     if (!inner) { *olen = 0; return; }
