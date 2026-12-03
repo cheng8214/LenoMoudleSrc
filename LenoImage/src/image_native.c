@@ -251,53 +251,18 @@ EXPORT void im_invert(const char* src, int n4, unsigned char* dst) {
     }
 }
 
-// ==================== WebP（运行时加载 libwebp，不引入编译期依赖）====================
-// stb_image 没有 WebP；这里按需 LoadLibrary，找到就用 WebPDecodeBGRA（输出正好是 BGRA）。
-// 找不到 ⇒ 返回 NULL，调用方报"不支持 WebP（缺 libwebp）"。
-#if defined(_WIN32)
-#include <windows.h>
-static void* webp_try_load(void) {
-    const char* names[] = {
-        "libwebp-7.dll", "libwebp.dll",
-        "build/leno_module/LenoSDL3/lib/win/libwebp-7.dll",
-        "lib/win/libwebp-7.dll",
-        "libwebp-7.dll",
-        NULL
-    };
-    for (int i = 0; names[i]; i++) {
-        HMODULE h = LoadLibraryA(names[i]);
-        if (h) return (void*)h;
-    }
-    return NULL;
-}
-static void* webp_sym(void* h, const char* n) { return (void*)GetProcAddress((HMODULE)h, n); }
-#else
-#include <dlfcn.h>
-static void* webp_try_load(void) {
-    const char* names[] = { "libwebp.so.7", "libwebp.so", NULL };
-    for (int i = 0; names[i]; i++) {
-        void* h = dlopen(names[i], RTLD_LAZY);
-        if (h) return h;
-    }
-    return NULL;
-}
-static void* webp_sym(void* h, const char* n) { return dlsym(h, n); }
-#endif
-
-typedef int (*webp_info_fn)(const unsigned char*, size_t, int*, int*);
-typedef unsigned char* (*webp_dec_fn)(const unsigned char*, size_t, int*, int*);
+// ==================== WebP（libwebp 源码**编进本 DLL**，不依赖外部 libwebp-7.dll）====================
+// 只用 libwebp 的**解码**子集（src/dec + src/dsp + src/utils，见 libwebp/）。
+// 输出 WebPDecodeBGRA 正好是 BGRA，与 LenoImage 的 px 口径一致，无需交换。
+#include "webp/decode.h"
 
 EXPORT int im_is_webp(const char* data, int n) {
     return n >= 12 && memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WEBP", 4) == 0;
 }
 
 EXPORT void* im_decode_webp(const char* data, int n, int* out_w, int* out_h) {
-    void* lib = webp_try_load();
-    if (!lib) return NULL;
-    webp_dec_fn dec = (webp_dec_fn)webp_sym(lib, "WebPDecodeBGRA");
-    if (!dec) return NULL;
     int w = 0, h = 0;
-    unsigned char* px = dec((const unsigned char*)data, (size_t)n, &w, &h);
+    unsigned char* px = WebPDecodeBGRA((const uint8_t*)data, (size_t)n, &w, &h);
     if (!px) return NULL;
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
