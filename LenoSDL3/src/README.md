@@ -26,7 +26,7 @@ cd build/leno_module/LenoSDL3/src
 ./build_android.sh x86_64       # 只编一个 ABI
 ```
 
-产物落在 `../lib/android/<abi>/`：`libSDL3.so`、`libSDL3_image.so`、`libSDL3_ttf.so`。
+产物落在 `../lib/android/<abi>/`：`libSDL3.so`、`libSDL3_ttf.so`。
 中间构建树在 `src/build/<abi>/`（**已 gitignore**，可以随时删）。
 
 需要：NDK（默认 `/c/android-toolchain/android-ndk-r27c`，可用 `ANDROID_NDK_HOME` 覆盖）、
@@ -36,12 +36,12 @@ CMake ≥ 3.16、ninja 或 GNU make。
 
 ### 1. 依赖全部 `vendored`，不找系统库
 
-`SDLIMAGE_VENDORED=ON` / `SDLTTF_VENDORED=ON` ⇒ libpng/jpeg/webp/zlib/freetype/harfbuzz
-全部**静态链进** `libSDL3_image.so` / `libSDL3_ttf.so`。用 `llvm-readelf -d` 看，它们的
-`NEEDED` 里只有 `libSDL3.so` + `libc/libm/libdl`，**没有** `libwebp.so.7` 之类。
+`SDLTTF_VENDORED=ON` ⇒ freetype/harfbuzz 全部**静态链进** `libSDL3_ttf.so`。
+用 `llvm-readelf -d` 看，它的 `NEEDED` 里只有 `libSDL3.so` + `libc/libm/libdl`。
 
-这一点和 Windows 侧不同：Windows 的 `SDL3_image.dll` 旁边还摆着三个 `libwebp-*.dll`。
-Android 侧不这么做是因为省事且更稳 —— 少三个必须按 ABI 分发的文件，就少三处会走岔的地方。
+> 2026-12-03：**不再编 SDL3_image**（源码已从本仓删除）。LenoSDL3 的图像加载/保存与
+> GIF 动画改由 **LenoImage**（`image_native.dll`，内含 stb_image + 自写 GIF + 静态 libwebp 解码）承担，
+> 因此三端都不再需要 `SDL3_image` 及其 `libwebp*` 依赖。
 
 ### 2. 关掉 AVIF / JXL / TIFF / SVG / plutosvg
 
@@ -74,8 +74,8 @@ exception，ART 于是 `AssertNoPendingException` 直接杀进程。
 所以当前能用的是**不碰窗口**的那条链（c14 已全部实测通过）：
 
 - `SDL_CreateSurface` / `SDL_FillSurfaceRect`（CPU 侧 surface 全部可用）
-- SDL3_image：PNG/JPEG/WebP 编解码
 - SDL3_ttf：freetype + harfbuzz 栅格化，中文/emoji 正常（用 `/system/fonts/NotoSansCJK-Regular.ttc`）
+- 图像：由 **LenoImage** 提供（stb_image 解码 + PNG/JPEG 编码 + GIF 多帧 + 静态 libwebp）
 
 要做真正的窗口/GPU 渲染，正路是把宿主改成 SDL 官方的 `android-project` 形态
 （`sdl3/android-project/` 里有现成的 Java 与 Gradle 骨架），而不是继续在
