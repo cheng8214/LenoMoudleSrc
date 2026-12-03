@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # ============================================================================
-# LenoSDL3 —— 把 SDL3 / SDL3_image / SDL3_ttf 交叉编译到 Android（arm64-v8a + x86_64）
+# LenoSDL3 —— 把 SDL3 / SDL3_ttf 交叉编译到 Android（arm64-v8a + x86_64）
 #
-# 产物：../lib/android/<abi>/libSDL3.so、libSDL3_image.so、libSDL3_ttf.so
+# 产物：../lib/android/<abi>/libSDL3.so、libSDL3_ttf.so
+#   （2026-12-03：**不再编 SDL3_image** —— 图像加载/保存与 GIF 动画已改用 LenoImage）
 #   —— 这三个 .so 与 libleno.so 同目录分发，`ffi.load("libSDL3.so")` 走裸名命中。
 #
 # 依赖源码**全部随模块入库**（见 src/README.md 的版本清单），所以这个脚本
@@ -132,33 +133,22 @@ for ABI in $ABIS; do
     mkdir -p "$LIBOUT"
 
     # --- 1) SDL3 ---------------------------------------------------------
-    echo "[1/3] SDL3"
+    echo "[1/2] SDL3"
     build_one "$HERE/sdl3" "$BUILDS/sdl3" "$ABI" \
         -DSDL_SHARED=ON -DSDL_STATIC=OFF \
         -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL=OFF \
         -DSDL_UNIX_CONSOLE_BUILD=OFF
 
-    # --- 2) SDL3_image ---------------------------------------------------
-    # 依赖全部走 vendored（external/ 随模块入库），故**不需要系统里装 libpng 等**。
-    # 关掉 AVIF/JXL/TIFF/SVG：它们的依赖（aom、dav1d、libjxl、libtiff）会让
-    # .so 体积翻几倍，而 Leno 这边用不到。
-    echo "[2/3] SDL3_image"
-    build_one "$HERE/sdl3_image" "$BUILDS/sdl3_image" "$ABI" \
-        -DSDLIMAGE_VENDORED=ON \
-        -DSDLIMAGE_AVIF=OFF -DSDLIMAGE_JXL=OFF -DSDLIMAGE_TIF=OFF -DSDLIMAGE_SVG=OFF \
-        -DSDLIMAGE_SAMPLES=OFF -DSDLIMAGE_TESTS=OFF \
-        -DSDL3_DIR="$BUILDS/sdl3" -DCMAKE_PREFIX_PATH="$BUILDS/sdl3"
-
-    # --- 3) SDL3_ttf -----------------------------------------------------
-    echo "[3/3] SDL3_ttf"
+    # --- 2) SDL3_ttf -----------------------------------------------------
+    echo "[2/2] SDL3_ttf"
     build_one "$HERE/sdl3_ttf" "$BUILDS/sdl3_ttf" "$ABI" \
         -DSDLTTF_VENDORED=ON -DSDLTTF_PLUTOSVG=OFF -DSDLTTF_SAMPLES=OFF \
         -DSDL3_DIR="$BUILDS/sdl3" -DCMAKE_PREFIX_PATH="$BUILDS/sdl3"
 
     # --- 4) strip 并落到模块 lib/android/<abi>/ --------------------------
-    for so in libSDL3.so libSDL3_image.so libSDL3_ttf.so; do
+    for so in libSDL3.so libSDL3_ttf.so; do
         src=""
-        for cand in "$BUILDS/sdl3/$so" "$BUILDS/sdl3_image/$so" "$BUILDS/sdl3_ttf/$so"; do
+        for cand in "$BUILDS/sdl3/$so" "$BUILDS/sdl3_ttf/$so"; do
             [ -f "$cand" ] && { src="$cand"; break; }
         done
         [ -n "$src" ] || { echo "[x] 没找到 $so" >&2; exit 1; }
