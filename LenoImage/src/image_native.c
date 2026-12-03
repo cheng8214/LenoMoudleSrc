@@ -268,3 +268,110 @@ EXPORT void* im_decode_webp(const char* data, int n, int* out_w, int* out_h) {
     if (out_h) *out_h = h;
     return px;
 }
+
+// ==================== BMP 编码（32bpp BGRA，行序自下而上）====================
+// 为什么补它：SDL3.saveBMP 以前转给 SDL3_image；去掉 SDL3_image 后需要自己写。
+// BMP 头部 54 字节（BITMAPFILEHEADER 14 + BITMAPINFOHEADER 40），像素行 4 字节对齐。
+EXPORT void* im_encode_bmp(const char* bgra, int w, int h, int* out_n) {
+    int stride = w * 4;                       // 32bpp：天然 4 字节对齐
+    int data = stride * h;
+    int total = 54 + data;
+    unsigned char* out = (unsigned char*)malloc((size_t)total);
+    if (!out) return NULL;
+    memset(out, 0, 54);
+    out[0] = 'B'; out[1] = 'M';
+    out[2] = (unsigned char)(total); out[3] = (unsigned char)(total >> 8);
+    out[4] = (unsigned char)(total >> 16); out[5] = (unsigned char)(total >> 24);
+    out[10] = 54;                             // 像素数据偏移
+    out[14] = 40;                             // BITMAPINFOHEADER 大小
+    out[18] = (unsigned char)(w); out[19] = (unsigned char)(w >> 8);
+    out[20] = (unsigned char)(w >> 16); out[21] = (unsigned char)(w >> 24);
+    out[22] = (unsigned char)(h); out[23] = (unsigned char)(h >> 8);
+    out[24] = (unsigned char)(h >> 16); out[25] = (unsigned char)(h >> 24);
+    out[26] = 1;                              // planes
+    out[28] = 32;                             // bpp
+    out[30] = 0;                              // BI_RGB
+    out[34] = (unsigned char)(data); out[35] = (unsigned char)(data >> 8);
+    out[36] = (unsigned char)(data >> 16); out[37] = (unsigned char)(data >> 24);
+    for (int y = 0; y < h; y++) {
+        memcpy(out + 54 + (size_t)(h - 1 - y) * stride,
+               bgra + (size_t)y * stride, (size_t)stride);
+    }
+    if (out_n) *out_n = total;
+    return out;
+}
+
+// ==================== 面积平均缩放（BOX）====================
+// 缩小时把源矩形内所有像素求平均（缩略图比双线性更干净）；放大时退化为最近邻。
+EXPORT void im_resize_box(const char* src, int sw, int sh, unsigned char* dst, int dw, int dh) {
+    const unsigned char* s = (const unsigned char*)src;
+    for (int y = 0; y < dh; y++) {
+        int y0 = (int)((long long)y * sh / dh);
+        int y1 = (int)((long long)(y + 1) * sh / dh);
+        if (y1 <= y0) y1 = y0 + 1;
+        if (y1 > sh) y1 = sh;
+        for (int x = 0; x < dw; x++) {
+            int x0 = (int)((long long)x * sw / dw);
+            int x1 = (int)((long long)(x + 1) * sw / dw);
+            if (x1 <= x0) x1 = x0 + 1;
+            if (x1 > sw) x1 = sw;
+            int cnt = (x1 - x0) * (y1 - y0);
+            int r = 0, g = 0, b = 0, a = 0;
+            for (int yy = y0; yy < y1; yy++) {
+                for (int xx = x0; xx < x1; xx++) {
+                    const unsigned char* p = s + ((size_t)yy * sw + xx) * 4;
+                    b += p[0]; g += p[1]; r += p[2]; a += p[3];
+                }
+            }
+            unsigned char* d = dst + ((size_t)y * dw + x) * 4;
+            d[0] = (unsigned char)(b / cnt);
+            d[1] = (unsigned char)(g / cnt);
+            d[2] = (unsigned char)(r / cnt);
+            d[3] = (unsigned char)(a / cnt);
+        }
+    }
+}
+
+// JPEG EXIF 方向交还 Leno 侧处理太麻烦：这里只暴露"是否需要转置"的读法
+// （读 APP1 里的 0x0112 Orientation；读不到返回 1 = 正常）
+EXPORT int im_jpeg_orientation(const char* data, int n) {
+    const unsigned char* d = (const unsigned char*)data;
+    if (n < 4 || d[0] != 0xFF || d[1] != 0xD8) return 1;
+    int i = 2;
+    while (i + 4 <= n) {
+        if (d[i] != 0xFF) { i++; continue; }
+        int m = d[i + 1];
+        if (m == 0xD8 || m == 0x01) { i += 2; continue; }
+        int len = (d[i + 2] << 8) | d[i + 3];
+        if (len < 2) break;
+        if (m == 0xE1 && i + 4 + 6 <= n) {
+            const unsigned char* p = d + i + 4;
+            if (len >= 8 && memcmp(p, "Exif\0\0", 6) == 0) {
+                const unsigned char* t = p + 6;
+                const unsigned char* end = d + i + 2 + len;
+                if (t + 8 > end) return 1;
+                int le = (t[0] == 'I');
+                // TIFF 头：字节 2-3 是魔数 42，IFD 偏移在字节 4-7（此前误读 2-5 ⇒ 偏移永远是 42）
+                int tiff = le
+                    ? (t[4] | (t[5] << 8) | (t[6] << 16) | (t[7] << 24))
+                    : ((t[4] << 24) | (t[5] << 16) | (t[6] << 8) | t[7]);
+                const unsigned char* ifd = t + tiff;
+                if (ifd + 2 > end) return 1;
+                int cnt = le ? (ifd[0] | (ifd[1] << 8)) : ((ifd[0] << 8) | ifd[1]);
+                const unsigned char* e = ifd + 2;
+                for (int k = 0; k < cnt; k++, e += 12) {
+                    if (e + 12 > end) break;
+                    int tag = le ? (e[0] | (e[1] << 8)) : ((e[0] << 8) | e[1]);
+                    if (tag == 0x0112) {
+                        int v = le ? (e[8] | (e[9] << 8)) : ((e[8] << 8) | e[9]);
+                        if (v >= 1 && v <= 8) return v;
+                        return 1;
+                    }
+                }
+            }
+        }
+        i += 2 + len;
+        if (m == 0xDA) break;                 // SOS 之后是压缩数据
+    }
+    return 1;
+}
