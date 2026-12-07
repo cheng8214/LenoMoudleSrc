@@ -12,7 +12,7 @@ cd "$(dirname "$0")"
 mkdir -p ../lib/linux
 
 echo "Building libhwcore.so ..."
-gcc -O2 -fPIC -shared -Wall -Wextra \
+gcc -O2 -fPIC -shared -Wall -Wextra -static-libgcc \
     -DHWCORE_EXPORTS \
     -o ../lib/linux/libhwcore.so \
     hw_posix.c \

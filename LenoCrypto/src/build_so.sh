@@ -4,5 +4,5 @@
 set -e
 cd "$(dirname "$0")"
 mkdir -p ../lib/linux
-gcc -shared -O2 -Wall -Wextra -fPIC -o ../lib/linux/crypto_native.so crypto_native.c
+gcc -shared -O2 -Wall -Wextra -fPIC -static-libgcc -o ../lib/linux/crypto_native.so crypto_native.c
 echo "Done: ../lib/linux/crypto_native.so"

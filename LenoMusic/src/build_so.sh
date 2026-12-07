@@ -7,7 +7,7 @@ set -e
 cd "$(dirname "$0")"
 
 echo "Building miniaudio.so..."
-gcc -shared -fPIC -O2 -o miniaudio.so miniaudio_dll.c -lm -lpthread -ldl
+gcc -shared -fPIC -O2 -static-libgcc -o miniaudio.so miniaudio_dll.c -lm -lpthread -ldl
 
 echo "Copying to lib/linux/..."
 mkdir -p ../lib/linux

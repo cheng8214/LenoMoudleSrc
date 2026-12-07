@@ -12,7 +12,7 @@ REM   * advapi32 is required by hw_drvload.c (OpenSCManager/CreateService).
 
 echo Building hwcore.dll ...
 
-gcc -shared -O2 -w -o ..\lib\win\hwcore.dll ^
+gcc -shared -O2 -w -static-libgcc -o ..\lib\win\hwcore.dll ^
   hwcore.c hw_util.c hw_fw.c hw_wmi.c hw_hw.c hw_dev.c hw_parse.c ^
   hw_sensor.c hw_cpu.c hw_sio.c hw_sio_boards.c hw_drvload.c hw_embed_drv.c ^
   -I. ^
