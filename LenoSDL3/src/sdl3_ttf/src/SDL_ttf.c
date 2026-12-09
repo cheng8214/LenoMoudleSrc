@@ -3600,8 +3600,14 @@ static bool CollectGlyphs(TTF_Font *font, const char *text, size_t length, TTF_D
         }
 
         // Compute positions
+        // ★ Leno 2026-12-09 修复（backport 官方 main 分支）：原上游 3.2.2 用
+        //   pos->font->ascent（字形自己字体的 ascent）定位 ⇒ fallback 中文走雅黑
+        //   (ascent 16) 时比主字体 Consolas (ascent 12) 低 4px，中英混排整行中文下沉。
+        //   正确做法：所有字形共用主字体 font 的 ascent（基线统一，和 DirectWrite/VSCode
+        //   一致），字形自己的 top 在渲染时再从基线扣掉。实测改完后 Consolas + 中文
+        //   fallback 基线正常，`()` 也有等宽字体的自然间隙。
         pos->x = x + pos->x_offset;
-        pos->y = y + F26Dot6(pos->font->ascent) - pos->y_offset;
+        pos->y = y + F26Dot6(font->ascent) - pos->y_offset;
         x += pos->x_advance;
         y += pos->y_advance;
 #if !TTF_USE_HARFBUZZ
