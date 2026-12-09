@@ -17,6 +17,16 @@ project(SDL3_ttf
     VERSION "${MAJOR_VERSION}.${MINOR_VERSION}.${MICRO_VERSION}"
 )
 
+# ★ Leno：MSVC 必须按 UTF-8 读源码。
+#   本仓源码是 UTF-8（无 BOM），而 MSVC 默认按系统代码页解码（本机 936/GBK）。
+#   GBK 下 `//` 注释行末尾的多字节字符会把换行符当成双字节字符的尾字节吞掉，
+#   下一行代码被静默注释掉（2026-12-09 实测：SDL_ttf.c 的 `pos->x = ...` 整行消失
+#   ⇒ 文字宽度读到未初始化内存、surface 宽度变几百万 ⇒ 界面渲染越界崩溃）。
+#   /utf-8 让 MSVC 按 UTF-8 解码源码（对 freetype/harfbuzz 子目标同样生效）。
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/GetGitRevisionDescription.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/PkgConfigHelper.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/PrivateSdlFunctions.cmake")
