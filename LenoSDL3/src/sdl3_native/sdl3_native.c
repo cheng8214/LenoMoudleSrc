@@ -218,21 +218,18 @@ L3_EXPORT int l3_push_aa_line(unsigned char *buf, int vn,
     return push_aa_line_raw((L3Vtx *)buf, vn, x1, y1, x2, y2, cr, cg, cb, ca);
 }
 
-// 一条边拆成 segs 段（端点色线性插值，分段取中色）；返回新的顶点数
-//   p[0..11] = x1,y1,x2,y2, r1,g1,b1,a1, r2,g2,b2,a2
-//   ⚠ 参数打包成数组：Leno 的 clib 调用上限 12 个实参（FFI_MAX_ARGS），展开写是 15 个
-L3_EXPORT int l3_edge_aa(unsigned char *buf, int vn, const double *p, int segs) {
+// 一条边拆成 segs 段 → 往顶点缓冲追加（供 l3_edge_aa 与 l3_tri_fill 复用；同一套算术）
+static int edge_aa_into(L3Vtx *out, int vn,
+                        double x1, double y1, double x2, double y2,
+                        double r1, double g1, double b1, double a1,
+                        double r2, double g2, double b2, double a2, int segs) {
     if (segs <= 0) return vn;
-    double x1 = p[0], y1 = p[1], x2 = p[2], y2 = p[3];
-    double r1 = p[4], g1 = p[5], b1 = p[6], a1 = p[7];
-    double r2 = p[8], g2 = p[9], b2 = p[10], a2 = p[11];
     double dx = (x2 - x1) / (double)segs;
     double dy = (y2 - y1) / (double)segs;
     double dr = (r2 - r1) / (double)segs;
     double dg = (g2 - g1) / (double)segs;
     double db = (b2 - b1) / (double)segs;
     double da = (a2 - a1) / (double)segs;
-    L3Vtx *out = (L3Vtx *)buf;
     for (int i = 0; i < segs; i++) {
         double t0 = (double)i;
         double t1 = (double)(i + 1);
@@ -246,6 +243,16 @@ L3_EXPORT int l3_edge_aa(unsigned char *buf, int vn, const double *p, int segs) 
                               mr, mg, mb, ma);
     }
     return vn;
+}
+
+// 一条边拆成 segs 段（端点色线性插值，分段取中色）；返回新的顶点数
+//   p[0..11] = x1,y1,x2,y2, r1,g1,b1,a1, r2,g2,b2,a2
+//   ⚠ 参数打包成数组：Leno 的 clib 调用上限 12 个实参（FFI_MAX_ARGS），展开写是 15 个
+L3_EXPORT int l3_edge_aa(unsigned char *buf, int vn, const double *p, int segs) {
+    if (segs <= 0) return vn;
+    return edge_aa_into((L3Vtx *)buf, vn,
+                        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+                        p[8], p[9], p[10], p[11], segs);
 }
 
 // ============================================================================
@@ -556,4 +563,161 @@ L3_EXPORT int l3_grad_rounded_quads(unsigned char *out, int max_quads,
         yy += step;
     }
     return qn;
+}
+
+// ============================================================================
+// AA 线段批处理（对应 flushBatches 的连续斜线段循环）
+//   lines[4*count] f32 = x1,y1,x2,y2 ...；从 start 起消费连续满足 lineAA 的线段
+//   （abs(dy)<0.01 或 abs(dx)<0.01 视为轴对齐 ⇒ 留给 SDL_RenderLine，与原口径一致）
+//   每条 6 顶点（8 f32）写进 out；返回消费条数（写出顶点数 = 返回值*6）
+// ============================================================================
+static int line_aa_ok(double x1, double y1, double x2, double y2) {
+    double ex = 0.01;
+    if ((y2 - y1) < ex && (y1 - y2) < ex) return 0;   // 横线
+    if ((x2 - x1) < ex && (x1 - x2) < ex) return 0;   // 竖线
+    return 1;
+}
+
+L3_EXPORT int l3_aa_lines_run(unsigned char *out, const float *lines,
+                              int start, int count, double cr, double cg, double cb, double ca) {
+    if (start < 0) start = 0;
+    if (count < 0) count = 0;
+    int i = start;
+    L3Vtx *v = (L3Vtx *)out;
+    int vn = 0;
+    while (i < count) {
+        const float *t = lines + (size_t)i * 4u;
+        double x1 = (double)t[0];
+        double y1 = (double)t[1];
+        double x2 = (double)t[2];
+        double y2 = (double)t[3];
+        if (!line_aa_ok(x1, y1, x2, y2)) break;
+        vn = push_aa_line_raw(v, vn, x1, y1, x2, y2, cr, cg, cb, ca);
+        i++;
+    }
+    return i - start;
+}
+
+// ============================================================================
+// 三角形 AA 填充（对应 triFillAA：主体 3 顶点 + 三条内缩边 AA 带）
+//   p[0..17] = x0,y0,x1,y1,x2,y2, r0,g0,b0,a0, r1,g1,b1,a1, r2,g2,b2,a2
+//   bodyOut：3 顶点（96 字节）；rimOut：最多 24*3*6=432 顶点（13824 字节）
+//   blendOk：调用方 bxBlend == BLEND（非 BLEND 不做 AA 边带，与原逻辑一致）
+//   返回主体顶点数（0 = 退化不画）；边带顶点数写进 *rimCount
+// ============================================================================
+L3_EXPORT int l3_tri_fill(unsigned char *bodyOut, unsigned char *rimOut,
+                          const double *p, int blendOk, int grad, int *rimCount) {
+    *rimCount = 0;
+    double x0 = p[0], y0 = p[1], x1 = p[2], y1 = p[3], x2 = p[4], y2 = p[5];
+    double r0 = p[6], g0 = p[7], b0 = p[8], a0 = p[9];
+    double r1 = p[10], g1 = p[11], b1 = p[12], a1 = p[13];
+    double r2 = p[14], g2 = p[15], b2 = p[16], a2 = p[17];
+    // 内心 = (a·A + b·B + c·C)/(a+b+c)（a/b/c 是对边长度）；内切圆半径 = 2·面积 / 周长
+    double la = sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
+    double lb = sqrt((x0 - x2) * (x0 - x2) + (y0 - y2) * (y0 - y2));
+    double lc = sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+    double per = la + lb + lc;
+    if (per <= 0.0) return 0;
+    double ix = (la * x0 + lb * x1 + lc * x2) / per;
+    double iy = (la * y0 + lb * y1 + lc * y2) / per;
+    double rin = fabs((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)) / per;
+    int soft = blendOk && rin > 4.0;
+    double k = soft ? (rin - 0.5) / rin : 1.0;
+    double sx0 = ix + (x0 - ix) * k, sy0 = iy + (y0 - iy) * k;
+    double sx1 = ix + (x1 - ix) * k, sy1 = iy + (y1 - iy) * k;
+    double sx2 = ix + (x2 - ix) * k, sy2 = iy + (y2 - iy) * k;
+    L3Vtx *bv = (L3Vtx *)bodyOut;
+    bv[0].u = 0.0f; bv[0].v = 0.0f;
+    bv[1].u = 0.0f; bv[1].v = 0.0f;
+    bv[2].u = 0.0f; bv[2].v = 0.0f;
+    bv[0].x = (float)sx0; bv[0].y = (float)sy0;
+    bv[0].r = (float)r0; bv[0].g = (float)g0; bv[0].b = (float)b0; bv[0].a = (float)a0;
+    bv[1].x = (float)sx1; bv[1].y = (float)sy1;
+    bv[1].r = (float)r1; bv[1].g = (float)g1; bv[1].b = (float)b1; bv[1].a = (float)a1;
+    bv[2].x = (float)sx2; bv[2].y = (float)sy2;
+    bv[2].r = (float)r2; bv[2].g = (float)g2; bv[2].b = (float)b2; bv[2].a = (float)a2;
+    if (!soft) return 3;
+    int segPer = 1;
+    if (grad) {
+        double longest = la;
+        if (lb > longest) longest = lb;
+        if (lc > longest) longest = lc;
+        segPer = (int)(longest / 6.0);
+        if (segPer < 4) segPer = 4;
+        if (segPer > 24) segPer = 24;
+    }
+    L3Vtx *rv = (L3Vtx *)rimOut;
+    int vn = 0;
+    vn = edge_aa_into(rv, vn, sx0, sy0, sx1, sy1, r0, g0, b0, a0, r1, g1, b1, a1, segPer);
+    vn = edge_aa_into(rv, vn, sx1, sy1, sx2, sy2, r1, g1, b1, a1, r2, g2, b2, a2, segPer);
+    vn = edge_aa_into(rv, vn, sx2, sy2, sx0, sy0, r2, g2, b2, a2, r0, g0, b0, a0, segPer);
+    *rimCount = vn;
+    return 3;
+}
+
+// ============================================================================
+// 线性渐变矩形（对应 fillGradientRect）：写 6 个顶点到 out（192 字节）
+//   dir = 0 竖向（c1 在上、c2 在下）；dir = 1 横向（c1 在左、c2 在右）
+// ============================================================================
+L3_EXPORT void l3_grad_rect_verts(unsigned char *out,
+                                  double x, double y, double w, double h,
+                                  uint32_t c1, uint32_t c2, int dir, double alpha_scale) {
+    L3Vtx *v = (L3Vtx *)out;
+    double r1, g1, b1, a1, r2, g2, b2, a2;
+    rgba_f(c1, alpha_scale, &r1, &g1, &b1, &a1);
+    rgba_f(c2, alpha_scale, &r2, &g2, &b2, &a2);
+    double x2 = x + w;
+    double y2 = y + h;
+    // ① 左上、② 右上、③ 右下、④ 左上、⑤ 右下、⑥ 左下（两个三角形 = 6 顶点）
+    float xs[6] = { (float)x, (float)x2, (float)x2, (float)x, (float)x2, (float)x };
+    float ys[6] = { (float)y, (float)y, (float)y2, (float)y, (float)y2, (float)y2 };
+    for (int k = 0; k < 6; k++) {
+        v[k].x = xs[k];
+        v[k].y = ys[k];
+        v[k].u = 0.0f;
+        v[k].v = 0.0f;
+    }
+    if (dir == 1) {
+        // 横向：左列 c1、右列 c2 ⇒ 左列 0,3,5；右列 1,2,4
+        int lc1[3] = { 0, 3, 5 };
+        int rc2[3] = { 1, 2, 4 };
+        for (int k = 0; k < 3; k++) {
+            L3Vtx *p1 = &v[lc1[k]];
+            p1->r = (float)r1; p1->g = (float)g1; p1->b = (float)b1; p1->a = (float)a1;
+            L3Vtx *p2 = &v[rc2[k]];
+            p2->r = (float)r2; p2->g = (float)g2; p2->b = (float)b2; p2->a = (float)a2;
+        }
+    } else {
+        // 竖向：上排 c1、下排 c2 ⇒ 上排 0,1,3；下排 2,4,5
+        int tc1[3] = { 0, 1, 3 };
+        int bc2[3] = { 2, 4, 5 };
+        for (int k = 0; k < 3; k++) {
+            L3Vtx *p1 = &v[tc1[k]];
+            p1->r = (float)r1; p1->g = (float)g1; p1->b = (float)b1; p1->a = (float)a1;
+            L3Vtx *p2 = &v[bc2[k]];
+            p2->r = (float)r2; p2->g = (float)g2; p2->b = (float)b2; p2->a = (float)a2;
+        }
+    }
+}
+
+// ============================================================================
+// 裁剪交集（对应 pushClipRect 的 SDL_Rect 求交）：cur/rect/out 都是 4 个 i32 (x,y,w,h)
+//   返回 0 = 交集与 cur 完全一致（不写 out）；1 = 收紧（已写 out）
+// ============================================================================
+L3_EXPORT int l3_clip_intersect(const int *cur, const int *rect, int *out) {
+    int cx = cur[0], cy = cur[1], cw = cur[2], ch = cur[3];
+    int rx = rect[0], ry = rect[1], rw = rect[2], rh = rect[3];
+    int ix = rx > cx ? rx : cx;
+    int iy = ry > cy ? ry : cy;
+    int ix2 = rx + rw;
+    if (ix2 > cx + cw) ix2 = cx + cw;
+    int iy2 = ry + rh;
+    if (iy2 > cy + ch) iy2 = cy + ch;
+    int iw = ix2 - ix;
+    if (iw < 0) iw = 0;
+    int ih = iy2 - iy;
+    if (ih < 0) ih = 0;
+    if (ix == cx && iy == cy && iw == cw && ih == ch) return 0;
+    out[0] = ix; out[1] = iy; out[2] = iw; out[3] = ih;
+    return 1;
 }

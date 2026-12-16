@@ -51,6 +51,10 @@ sh build_so.sh     # → ../../lib/linux/sdl3_native.so（Linux 机器上编）
 | `l3_mask9_verts(out, …)` | `emitMask9` | 九宫格拉伸蒙版顶点（恒 36 顶点） |
 | `l3_tex_batch_verts(v, idx, entries, n)` | `flushTexBatch` | 文字批处理顶点 + 固定索引 |
 | `l3_grad_rounded_quads(out, maxq, …)` | `fillGradientRoundedRect` | 一次生成全部行的圆角渐变四边形（调用方一次 RenderGeometry） |
+| `l3_aa_lines_run(out, lines, start, n, …)` | `flushBatches` 斜线段段 | 连续斜线段一次生成全部 AA 顶点（取代逐条 `push_aa_line` 调用）；返回消费条数（2026-12-16 第二批） |
+| `l3_tri_fill(bodyOut, rimOut, p, blendOk, grad, rimCountOut)` | `triFillAA` | 内心/内缩/segPer/三条边带全在 C；`p[18]` 参数块（f64）（第二批） |
+| `l3_grad_rect_verts(out, x,y,w,h, c1,c2,dir,alpha)` | `fillGradientRect` | 6 顶点线性渐变（第二批；随之删掉 Leno 的 `_rgbaF`/`_setVertColor`） |
+| `l3_clip_intersect(cur, rect, out)` | `pushClipRect` | SDL_Rect 交集（4×i32）；返回 0 相同 / 1 收紧（第二批） |
 
 ## 实测（2026-12-14，本机 Windows x64，模块 `test/bench_native_rr.leno` / `test/bench_native_verts.leno`）
 
