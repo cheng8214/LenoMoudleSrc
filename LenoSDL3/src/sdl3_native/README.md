@@ -55,6 +55,8 @@ sh build_so.sh     # → ../../lib/linux/sdl3_native.so（Linux 机器上编）
 | `l3_tri_fill(bodyOut, rimOut, p, blendOk, grad, rimCountOut)` | `triFillAA` | 内心/内缩/segPer/三条边带全在 C；`p[18]` 参数块（f64）（第二批） |
 | `l3_grad_rect_verts(out, x,y,w,h, c1,c2,dir,alpha)` | `fillGradientRect` | 6 顶点线性渐变（第二批；随之删掉 Leno 的 `_rgbaF`/`_setVertColor`） |
 | `l3_clip_intersect(cur, rect, out)` | `pushClipRect` | SDL_Rect 交集（4×i32）；返回 0 相同 / 1 收紧（第二批） |
+| `l3_rr_fan_verts(out, x,y,w,h, r, cr,cg,cb,ca)` | `fillRoundedGeom` | 圆角回退三角扇顶点（r>256 / 非 BLEND；返回 16/32/48 段对应顶点数）（第三批） |
+| `l3_rr_ring_pts(out, x,y,w,h, r)` | `drawRoundedGeom` | 圆角回退 1px 折线点列（每点 2×f32；返回总点数，含闭合点）（第三批） |
 
 ## 实测（2026-12-14，本机 Windows x64，模块 `test/bench_native_rr.leno` / `test/bench_native_verts.leno`）
 

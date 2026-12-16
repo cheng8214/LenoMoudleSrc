@@ -721,3 +721,91 @@ L3_EXPORT int l3_clip_intersect(const int *cur, const int *rect, int *out) {
     out[0] = ix; out[1] = iy; out[2] = iw; out[3] = ih;
     return 1;
 }
+
+// ============================================================================
+// 圆角回退几何（fillRoundedGeom / drawRoundedGeom）
+//   只在 r>256 / 非 BLEND 等回退路径使用（主路径是 SDF 蒙版）；顶点/折线生成
+//   同样下沉，让 sdl_renderer.leno 不再保留任何 Leno 顶点循环
+// ============================================================================
+
+// 四角三角扇顶点（无 AA 回退）；返回顶点数（4*3*segs）
+L3_EXPORT int l3_rr_fan_verts(unsigned char *out, double x, double y, double w, double h,
+                              double r, double cr, double cg, double cb, double ca) {
+    if (r <= 0.0) return 0;
+    if (r > w * 0.5) r = w * 0.5;
+    if (r > h * 0.5) r = h * 0.5;
+    int segs = 16;
+    if (r > 32.0) segs = 32;
+    if (r > 64.0) segs = 48;
+    double fr = r + 0.5;                 // 外扩 0.5px 消除与边框线的亚像素缝隙
+    double half_pi = 1.57079633;
+    int v_per_corner = 3 * segs;
+    L3Vtx *verts = (L3Vtx *)out;
+    for (int ci = 0; ci <= 3; ci++) {
+        double cx = 0.0, cy = 0.0, sa = 0.0;
+        switch (ci) {
+            case 0: cx = x + r;          cy = y + r;          sa = half_pi * 2.0; break;  // 左上 π→3π/2
+            case 1: cx = x + w - r;      cy = y + r;          sa = half_pi * 3.0; break;  // 右上 3π/2→2π
+            case 2: cx = x + w - r;      cy = y + h - r;      sa = 0.0;           break;  // 右下 0→π/2
+            case 3: cx = x + r;          cy = y + h - r;      sa = half_pi;        break;  // 左下 π/2→π
+        }
+        double step = half_pi / (double)segs;
+        for (int i = 0; i < segs; i++) {
+            double a1 = sa + step * (double)i;
+            double a2 = sa + step * (double)(i + 1);
+            int vi = ci * v_per_corner + i * 3;
+            verts[vi].x = (float)cx; verts[vi].y = (float)cy;
+            verts[vi].r = (float)cr; verts[vi].g = (float)cg;
+            verts[vi].b = (float)cb; verts[vi].a = (float)ca;
+            verts[vi].u = 0.0f; verts[vi].v = 0.0f;
+            verts[vi + 1].x = (float)(cx + fr * cos(a1));
+            verts[vi + 1].y = (float)(cy + fr * sin(a1));
+            verts[vi + 1].r = (float)cr; verts[vi + 1].g = (float)cg;
+            verts[vi + 1].b = (float)cb; verts[vi + 1].a = (float)ca;
+            verts[vi + 1].u = 0.0f; verts[vi + 1].v = 0.0f;
+            verts[vi + 2].x = (float)(cx + fr * cos(a2));
+            verts[vi + 2].y = (float)(cy + fr * sin(a2));
+            verts[vi + 2].r = (float)cr; verts[vi + 2].g = (float)cg;
+            verts[vi + 2].b = (float)cb; verts[vi + 2].a = (float)ca;
+            verts[vi + 2].u = 0.0f; verts[vi + 2].v = 0.0f;
+        }
+    }
+    return 4 * v_per_corner;
+}
+
+// 1px 圆角折线点列（无 AA 回退，SDL_RenderLines 口径：每点 2 个 f32 = 8 字节）
+//   四角各 (segs+1) 点 + 1 个闭合左直边点；返回点数 total
+L3_EXPORT int l3_rr_ring_pts(unsigned char *out, double x, double y,
+                             double w, double h, double r) {
+    if (r <= 0.0) return 0;
+    if (r > w * 0.5) r = w * 0.5;
+    if (r > h * 0.5) r = h * 0.5;
+    int segs = 16;
+    if (r > 32.0) segs = 32;
+    if (r > 64.0) segs = 64;
+    int pts = segs + 1;
+    int total = 4 * pts + 1;
+    double half_pi = 1.57079633;
+    float *buf = (float *)out;
+    for (int ci = 0; ci <= 3; ci++) {
+        double cx = 0.0, cy = 0.0, sa = 0.0;
+        switch (ci) {
+            case 0: cx = x + r;          cy = y + r;          sa = half_pi * 2.0; break;
+            case 1: cx = x + w - r;      cy = y + r;          sa = half_pi * 3.0; break;
+            case 2: cx = x + w - r;      cy = y + h - r;      sa = 0.0;           break;
+            case 3: cx = x + r;          cy = y + h - r;      sa = half_pi;        break;
+        }
+        double step = half_pi / (double)segs;
+        for (int i = 0; i <= segs; i++) {
+            double a = sa + step * (double)i;
+            int off = (ci * pts + i) * 2;
+            buf[off]     = (float)(cx + r * cos(a));
+            buf[off + 1] = (float)(cy + r * sin(a));
+        }
+    }
+    // 闭合左直边：左下弧终点 (x, y+h-r) → 左上弧起点 (x, y+r)
+    int last = (4 * pts) * 2;
+    buf[last]     = (float)x;
+    buf[last + 1] = (float)(y + r);
+    return total;
+}
