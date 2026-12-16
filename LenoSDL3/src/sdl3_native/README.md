@@ -57,6 +57,9 @@ sh build_so.sh     # → ../../lib/linux/sdl3_native.so（Linux 机器上编）
 | `l3_clip_intersect(cur, rect, out)` | `pushClipRect` | SDL_Rect 交集（4×i32）；返回 0 相同 / 1 收紧（第二批） |
 | `l3_rr_fan_verts(out, x,y,w,h, r, cr,cg,cb,ca)` | `fillRoundedGeom` | 圆角回退三角扇顶点（r>256 / 非 BLEND；返回 16/32/48 段对应顶点数）（第三批） |
 | `l3_rr_ring_pts(out, x,y,w,h, r)` | `drawRoundedGeom` | 圆角回退 1px 折线点列（每点 2×f32；返回总点数，含闭合点）（第三批） |
+| `l3_leading_ws(str8 s, n)` | `sdl_edit_text.leading_ws` | 行首空格/Tab 字节数（第四批；缩进参考线每帧每可见行调用） |
+| `l3_wrap_line(str8 s, n, asciiW, cpw, maxW, outBreaks, cap)` | `sdl_edit.wrap_line` | 完整 UTF-8 换行（C 扫字节解码 + ASCII/码点宽度表；输出每段结束**字符下标**）。旧 Leno `wrap_line` / `wrap_line_slow` / `wrap_line_by_char` 已删除（第四批） |
+| `l3_cpw_new/free/get/set` | `Font.charWidth` / `Font.cpwPtr` | 非 ASCII 码点宽度表（C 开放寻址哈希，Font 与 wrap_line 共用）（第四批） |
 
 ## 实测（2026-12-14，本机 Windows x64，模块 `test/bench_native_rr.leno` / `test/bench_native_verts.leno`）
 

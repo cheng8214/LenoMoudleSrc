@@ -27,6 +27,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -808,4 +809,165 @@ L3_EXPORT int l3_rr_ring_pts(unsigned char *out, double x, double y,
     buf[last]     = (float)x;
     buf[last + 1] = (float)(y + r);
     return total;
+}
+
+// ============================================================================
+// 编辑器文本工具（sdl_edit / sdl_edit_text，2026-12-16 第四批）
+// ============================================================================
+
+// 行首空白（空格/Tab）长度 —— 返回字节数（空白全是 1 字节 ASCII，等价字符数）
+L3_EXPORT int l3_leading_ws(const char *s, int n) {
+    int i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    return i;
+}
+
+// ---- 非 ASCII 码点宽度表（Font.charWidth 与 wrap_line 共用）----
+// 开放寻址哈希表：cp -> double width（missing 返回 -1.0；宽度不可能为负）
+typedef struct { int cp; double w; } L3Cpw;
+typedef struct { int cap; int cnt; L3Cpw *a; } L3CpwTable;
+
+static unsigned int l3_cpw_hash(int cp) {
+    return (unsigned int)cp * 2654435761u;
+}
+
+static int l3_cpw_slot(L3CpwTable *t, int cp, int *found) {
+    unsigned int m = (unsigned int)t->cap - 1u;
+    unsigned int idx = l3_cpw_hash(cp) & m;
+    for (;;) {
+        int k = t->a[idx].cp;
+        if (k == cp) { *found = 1; return (int)idx; }
+        if (k < 0) { *found = 0; return (int)idx; }
+        idx = (idx + 1u) & m;
+    }
+}
+
+static void l3_cpw_insert_raw(L3CpwTable *t, int cp, double w) {
+    unsigned int m = (unsigned int)t->cap - 1u;
+    unsigned int idx = l3_cpw_hash(cp) & m;
+    while (t->a[idx].cp >= 0) idx = (idx + 1u) & m;
+    t->a[idx].cp = cp;
+    t->a[idx].w = w;
+}
+
+static void l3_cpw_ensure_cap(L3CpwTable *t) {
+    if (t->cap == 0) {
+        t->cap = 64;
+        t->a = (L3Cpw *)malloc((size_t)t->cap * sizeof(L3Cpw));
+        if (!t->a) { t->cap = 0; return; }
+        for (int i = 0; i < t->cap; i++) { t->a[i].cp = -1; t->a[i].w = 0.0; }
+        return;
+    }
+    if ((t->cnt + 1) * 10 < t->cap * 7) return;
+    int oldCap = t->cap;
+    L3Cpw *oldA = t->a;
+    t->cap = oldCap * 2;
+    t->a = (L3Cpw *)malloc((size_t)t->cap * sizeof(L3Cpw));
+    if (!t->a) { t->a = oldA; t->cap = oldCap; return; }
+    for (int i = 0; i < t->cap; i++) { t->a[i].cp = -1; t->a[i].w = 0.0; }
+    for (int i = 0; i < oldCap; i++) {
+        if (oldA[i].cp >= 0) l3_cpw_insert_raw(t, oldA[i].cp, oldA[i].w);
+    }
+    free(oldA);
+}
+
+L3_EXPORT void *l3_cpw_new(void) {
+    L3CpwTable *t = (L3CpwTable *)malloc(sizeof(L3CpwTable));
+    if (!t) return NULL;
+    t->cap = 0; t->cnt = 0; t->a = NULL;
+    return (void *)t;
+}
+
+L3_EXPORT void l3_cpw_free(void *h) {
+    if (!h) return;
+    L3CpwTable *t = (L3CpwTable *)h;
+    if (t->a) free(t->a);
+    free(t);
+}
+
+L3_EXPORT double l3_cpw_get(void *h, int cp) {
+    if (!h) return -1.0;
+    L3CpwTable *t = (L3CpwTable *)h;
+    if (t->cap == 0) return -1.0;
+    int found = 0;
+    int idx = l3_cpw_slot(t, cp, &found);
+    if (!found) return -1.0;
+    return t->a[idx].w;
+}
+
+L3_EXPORT void l3_cpw_set(void *h, int cp, double w) {
+    if (!h || cp < 0) return;
+    L3CpwTable *t = (L3CpwTable *)h;
+    l3_cpw_ensure_cap(t);
+    if (t->cap == 0) return;
+    int found = 0;
+    int idx = l3_cpw_slot(t, cp, &found);
+    if (!found) t->cnt++;
+    t->a[idx].cp = cp;
+    t->a[idx].w = w;
+}
+
+// 换行（对应 sdl_edit.wrap_line；完整 UTF-8 路径，2026-12-16）
+//   s/n      : UTF-8 字节与字节数
+//   asciiW   : f64[128] 宽度表（与 Font.chWAscii 同步；-1 = 尚未测量）
+//   cpw      : l3_cpw_new() 的码点宽度表（非 ASCII）；NULL 视为全缺
+//   outBreaks: i32[]，写入每段结束的**字符下标**（不含），至少 n+1 空间
+// 返回：
+//   >= 0   : 段数
+//   -1     : 非法 UTF-8 序列（Leno 字符串不会出现；调用方兜底）
+//   -2     : outCap 不足
+//   -(b+3) : 第 b 个 ASCII 字节宽度未测
+//   -(cp+1000) : 码点 cp 非 ASCII 宽度未测（cp ≥ 128；不与此前码冲突）
+L3_EXPORT int l3_wrap_line(const char *s, int n, const double *asciiW, void *cpw,
+                           double maxW, int *outBreaks, int outCap) {
+    const unsigned char *u = (const unsigned char *)s;
+    double curW = 0.0;
+    int segStart = 0;
+    int qn = 0;
+    int ci = 0;
+    int i = 0;
+    while (i < n) {
+        unsigned char c = u[i];
+        int cp = 0;
+        int len = 1;
+        if (c < 0x80) {
+            cp = c; len = 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+            cp = ((c & 0x1F) << 6) | (u[i + 1] & 0x3F); len = 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+            cp = ((c & 0x0F) << 12) | ((u[i + 1] & 0x3F) << 6) | (u[i + 2] & 0x3F); len = 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
+            cp = ((c & 0x07) << 18) | ((u[i + 1] & 0x3F) << 12)
+               | ((u[i + 2] & 0x3F) << 6) | (u[i + 3] & 0x3F); len = 4;
+        } else {
+            return -1;
+        }
+        double cw = 0.0;
+        if (cp < 128) {
+            cw = asciiW[cp];
+            if (cw < 0.0) return -(cp + 3);
+        } else {
+            cw = l3_cpw_get(cpw, cp);
+            if (cw < 0.0) return -(cp + 1000);
+        }
+        if (curW + cw > maxW && ci > segStart) {
+            if (qn >= outCap) return -2;
+            outBreaks[qn++] = ci;
+            segStart = ci;
+            curW = cw;
+        } else {
+            curW = curW + cw;
+        }
+        i += len;
+        ci++;
+    }
+    if (segStart < ci) {
+        if (qn >= outCap) return -2;
+        outBreaks[qn++] = ci;
+    }
+    if (qn == 0) {
+        if (outCap <= 0) return -2;
+        outBreaks[qn++] = 0;
+    }
+    return qn;
 }
