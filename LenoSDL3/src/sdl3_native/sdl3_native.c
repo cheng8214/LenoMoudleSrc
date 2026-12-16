@@ -622,7 +622,10 @@ L3_EXPORT int l3_tri_fill(unsigned char *bodyOut, unsigned char *rimOut,
     double ix = (la * x0 + lb * x1 + lc * x2) / per;
     double iy = (la * y0 + lb * y1 + lc * y2) / per;
     double rin = fabs((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)) / per;
-    int soft = blendOk && rin > 4.0;
+    // 2026-12-16：原阈值 rin > 4.0 让小三角（TreeView/ComboBox/Menu 的 size=5 箭头，rin≈3.1）
+    //   完全不做 AA ⇒ 用户在浅色底上看到明显锯齿。现放开到 rin > 0.75（内缩 0.5px 后仍留主体；
+    //   更小的退化三角内缩会把主体缩没 ⇒ 仍保持硬边）。
+    int soft = blendOk && rin > 0.75;
     double k = soft ? (rin - 0.5) / rin : 1.0;
     double sx0 = ix + (x0 - ix) * k, sy0 = iy + (y0 - iy) * k;
     double sx1 = ix + (x1 - ix) * k, sy1 = iy + (y1 - iy) * k;
