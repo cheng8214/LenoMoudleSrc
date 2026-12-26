@@ -55008,6 +55008,33 @@ static void ma_channel_map_apply_f32(float* pFramesOut, const ma_channel* pChann
         return;
     }
 
+    /* ── LENO PATCH（2026-12-26，issue #19）：立体声 → 多声道**禁止自动上混** ──
+       Windows 11 + Voicemeeter Banana 7.1 输出时，miniaudio 默认 rectangular 混音把
+       立体声 FL/FR 扩散到 FC/SL/SR/RL/RR，后环绕/侧环绕共 4 个声道都有电平；
+       同一首歌走 Windows 媒体播放器 / VLC 只有前左/前右有信号。
+       WASAPI 共享模式强制打开设备 mix format 的 8 声道（仅设 engine.channels=2 不够），
+       所以直接在声道映射这一层拦住 2→N：只按位置精确匹配 FL→FL、FR→FR，
+       其余声道填 0；不改动 5.1/7.1 多声道源，也不改向下混音（channelsOut < channelsIn）。
+       ⚠ 升级 miniaudio 时务必把这段补回来（同文件 61000 行附近的 FILE_SHARE_WRITE patch）。 */
+    if (pChannelMapIn != NULL && pChannelMapOut != NULL &&
+        channelsIn == 2 && channelsOut > 2 &&
+        ma_channel_map_get_channel(pChannelMapIn, 2, 0) == MA_CHANNEL_FRONT_LEFT &&
+        ma_channel_map_get_channel(pChannelMapIn, 2, 1) == MA_CHANNEL_FRONT_RIGHT &&
+        ma_channel_map_get_channel(pChannelMapOut, channelsOut, 0) == MA_CHANNEL_FRONT_LEFT &&
+        ma_channel_map_get_channel(pChannelMapOut, channelsOut, 1) == MA_CHANNEL_FRONT_RIGHT) {
+        ma_uint64 iFrame;
+        ma_uint32 iChannel;
+        for (iFrame = 0; iFrame < frameCount; iFrame += 1) {
+            float* pOut = pFramesOut + iFrame*channelsOut;
+            pOut[0] = pFramesIn[iFrame*2 + 0];
+            pOut[1] = pFramesIn[iFrame*2 + 1];
+            for (iChannel = 2; iChannel < channelsOut; iChannel += 1) {
+                pOut[iChannel] = 0;
+            }
+        }
+        return;
+    }
+
     /* Getting here means we aren't running on an optimized conversion path. */
     if (channelsOut <= MA_MAX_CHANNELS) {
         ma_result result;

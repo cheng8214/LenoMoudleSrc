@@ -83,7 +83,17 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
 
 DLLEXPORT int ma_dll_engine_init(void) {
     if (g_engine_ref > 0) { g_engine_ref++; return 0; }
-    if (ma_engine_init(NULL, &g_engine) != MA_SUCCESS) return -1;
+    /* ★ 2026-12-26（issue #19）：立体声歌曲在 7.1 输出设备上被自动上混到环绕/侧环绕声道。
+       miniaudio 默认 engine 用设备原生声道数（7.1 = 8），且矩形混音把 FL/FR 扩散到
+       FC/SL/SR/RL/RR；Windows 媒体播放器 / VLC 则只输出 FL/FR。
+       这里显式要求 2 声道输出 + mono 只展开到左右声道：
+         · WASAPI 共享模式仍会用设备 mix format 的声道数（Windows 限制），
+           因此另在 miniaudio.h 的 ma_channel_map_apply_f32() 里拦住 2→N 上混（LENO PATCH）；
+         · 其它后端（DirectSound / ALSA / PulseAudio 等）按 config.channels=2 直接出立体声。 */
+    ma_engine_config config = ma_engine_config_init();
+    config.channels = 2;
+    config.monoExpansionMode = ma_mono_expansion_mode_stereo_only;
+    if (ma_engine_init(&config, &g_engine) != MA_SUCCESS) return -1;
     g_engine_ref = 1;
     return 0;
 }
