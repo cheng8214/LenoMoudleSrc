@@ -732,9 +732,22 @@ static void IME_SetTextInputArea(SDL_VideoData *videodata, HWND hwnd, const SDL_
         int font_height = rect->h;
 
         LOGFONTW font;
-        if (ImmGetCompositionFontW(himc, &font)) {
-            font_height = font.lfHeight;
+        if (!ImmGetCompositionFontW(himc, &font)) {
+            SDL_zero(font);
+            font.lfWeight = FW_NORMAL;
+            font.lfCharSet = DEFAULT_CHARSET;
+            font.lfQuality = CLEARTYPE_QUALITY;
+            SDL_wcslcpy(font.lfFaceName, L"Microsoft YaHei UI", SDL_arraysize(font.lfFaceName));
         }
+        // ★ Leno 2026-12-28（issue #22 4K 输入法候选/预编辑字极小）：
+        //   高 DPI（per-monitor v2）下 IME 组合窗口字体默认还是 96 DPI 的逻辑高度（如 -16px），
+        //   而本应用的文本输入区 rect 已按物理像素放大 ⇒ 组合文字/候选窗跟着被压成蚂蚁大小。
+        //   把组合字体高度对齐到实际文本行高 rect->h（正数 = 字符单元高度，下方定位公式也按正数算 ✓）
+        if (rect->h > 0 && font.lfHeight != rect->h) {
+            font.lfHeight = rect->h;
+            ImmSetCompositionFontW(himc, &font);
+        }
+        font_height = rect->h;
 
         SDL_zero(cof);
         cof.dwStyle = CFS_RECT;
