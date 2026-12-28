@@ -5,11 +5,13 @@
 **/*.a
 **/*.lib
 **/*.so
+**/*.dylib
 **/*.dll
 **/*.exe
 **/*.pdb
 **/*.ilk
 **/*.exp
+SHA256SUMS.mac.txt
 
 # Leno 编译缓存
 **/.lenocache/
