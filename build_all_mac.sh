@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # ============================================================================
-# build_all_mac.sh —— 一键构建 LenoMoudleSrc 全部 8 个模块的 macOS 原生动态库
+# build_all_mac.sh —— 一键构建 LenoMoudleSrc 全部 9 个模块的 macOS 原生动态库
 #
 # 默认产出 macOS 11.0+ Universal Binary (arm64 + x86_64)，Ad-hoc 签名，
 # 零 Homebrew/本机路径依赖，并生成 SHA256SUMS.mac.txt 校验清单。
 #
 # 用法：
-#   ./build_all_mac.sh                                  # 构建全部 10 个 dylib
+#   ./build_all_mac.sh                                  # 构建全部 11 个 dylib
 #   ARCHS="arm64" ./build_all_mac.sh                    # 仅构建 arm64
 #   ./build_all_mac.sh --install-to ../LenoLang/build/leno_module
 # ============================================================================
@@ -43,6 +43,7 @@ echo "=== Building all Leno macOS native modules (ARCHS=$ARCHS, minOS=$MACOS_MIN
 "$ROOT/LenoImage/src/build_dylib.sh"
 "$ROOT/LenoMusic/src/build_dylib.sh"
 "$ROOT/LenoQR/src/build_dylib.sh"
+"$ROOT/LenoSqlite/src/build_dylib.sh"
 "$ROOT/LenoZlib/src/build_dylib.sh"
 "$ROOT/LenoSDL3/src/build_mac.sh"
 "$ROOT/LenoWeb/src/build_mac.sh"
@@ -53,6 +54,7 @@ ARTIFACTS=(
     "LenoImage/lib/mac/image_native.dylib"
     "LenoMusic/lib/mac/miniaudio.dylib"
     "LenoQR/lib/mac/quirc.dylib"
+    "LenoSqlite/lib/mac/sqlite3.dylib"
     "LenoSDL3/lib/mac/SDL3.dylib"
     "LenoSDL3/lib/mac/SDL3_ttf.dylib"
     "LenoSDL3/lib/mac/sdl3_native.dylib"
