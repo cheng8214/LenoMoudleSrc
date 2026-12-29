@@ -88,7 +88,10 @@ DLLEXPORT int ma_dll_engine_init(void) {
        FC/SL/SR/RL/RR；Windows 媒体播放器 / VLC 则只输出 FL/FR。
        这里显式要求 2 声道输出 + mono 只展开到左右声道：
          · WASAPI 共享模式仍会用设备 mix format 的声道数（Windows 限制），
-           因此另在 miniaudio.h 的 ma_channel_map_apply_f32() 里拦住 2→N 上混（LENO PATCH）；
+           因此另在 miniaudio.h 里同时拦住两条 2→N 路径：
+             - ma_channel_map_apply_f32()（引擎节点/空间化路径，LENO PATCH）
+             - ma_channel_converter_init_preallocated() 的 weights 权重表
+               （WASAPI 设备转换路径，2026-12-30 复测补充）
          · 其它后端（DirectSound / ALSA / PulseAudio 等）按 config.channels=2 直接出立体声。 */
     ma_engine_config config = ma_engine_config_init();
     config.channels = 2;

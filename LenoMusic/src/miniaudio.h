@@ -55507,6 +55507,37 @@ MA_API ma_result ma_channel_converter_init_preallocated(const ma_channel_convert
                 }
             } break;
         }
+
+        /* ── LENO PATCH（2026-12-30，issue #19 复测）：weights 路径同样禁止立体声 2→N 自动上混 ──
+           上一版只在 ma_channel_map_apply_f32() 里拦住了 2→N；但引擎/设备实际会走
+           ma_channel_converter_process_pcm_frames__weights()：WASAPI 共享模式下设备内部是
+           7.1(8 声道)、client 是 2 声道时，rectangular 权重表把 FL/FR 扩散到
+           FC/LFE/SL/SR/RL/RR，这条路径不经过 ma_channel_map_apply_f32，
+           所以 7.1 设备上中置/环绕/侧环绕仍然都有电平。
+           这里在权重表建好后，把 2→N 且输入为 FL/FR 的映射收敛成精确 1:1（FL→FL、FR→FR），
+           其余输出权重清零；custom_weights（调用方显式指定权重）除外。
+           ⚠ 升级 miniaudio 时务必把这段补回来（同文件 55011 行附近的 apply_f32 patch）。 */
+        if (pConverter->channelsIn == 2 && pConverter->channelsOut > 2 &&
+            pConverter->mixingMode != ma_channel_mix_mode_custom_weights &&
+            ma_channel_map_get_channel(pConverter->pChannelMapIn, pConverter->channelsIn, 0) == MA_CHANNEL_FRONT_LEFT &&
+            ma_channel_map_get_channel(pConverter->pChannelMapIn, pConverter->channelsIn, 1) == MA_CHANNEL_FRONT_RIGHT) {
+            ma_uint32 iChannelOutFL;
+            ma_uint32 iChannelOutFR;
+            if (ma_channel_map_find_channel_position(pConverter->channelsOut, pConverter->pChannelMapOut, MA_CHANNEL_FRONT_LEFT, &iChannelOutFL) &&
+                ma_channel_map_find_channel_position(pConverter->channelsOut, pConverter->pChannelMapOut, MA_CHANNEL_FRONT_RIGHT, &iChannelOutFR)) {
+                for (iChannelIn = 0; iChannelIn < pConverter->channelsIn; iChannelIn += 1) {
+                    for (iChannelOut = 0; iChannelOut < pConverter->channelsOut; iChannelOut += 1) {
+                        float weight = ((iChannelIn == 0 && iChannelOut == iChannelOutFL) ||
+                                        (iChannelIn == 1 && iChannelOut == iChannelOutFR)) ? 1.0f : 0.0f;
+                        if (pConverter->format == ma_format_f32) {
+                            pConverter->weights.f32[iChannelIn][iChannelOut] = weight;
+                        } else {
+                            pConverter->weights.s16[iChannelIn][iChannelOut] = ma_channel_converter_float_to_fixed(weight);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     return MA_SUCCESS;
