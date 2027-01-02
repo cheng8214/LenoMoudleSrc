@@ -23,3 +23,8 @@ Thumbs.db
 *.user
 .vs/
 .vscode/
+
+# LenoPlayer：FFmpeg 8.0 源码与构建中间目录（体积大，可由 build_* 脚本重建）
+LenoPlayer/src/ffmpeg-src/
+LenoPlayer/src/ffmpeg/
+LenoPlayer/_ffmpeg_install/
