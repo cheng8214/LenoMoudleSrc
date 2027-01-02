@@ -96,6 +96,16 @@ static int lp_thread_start(lp_thread_t* t, lp_thread_fn fn, void* arg) {
 static void lp_thread_join(lp_thread_t* t) {
     if (*t) { WaitForSingleObject(*t, INFINITE); CloseHandle(*t); *t = NULL; }
 }
+static INIT_ONCE g_lp_net_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK lp_net_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    av_log_set_level(AV_LOG_ERROR);
+    avformat_network_init();
+    return TRUE;
+}
+static void lp_ensure_net_init(void) {
+    InitOnceExecuteOnce(&g_lp_net_once, lp_net_init_cb, NULL, NULL);
+}
 #else
 typedef pthread_mutex_t lp_mutex_t;
 typedef pthread_cond_t lp_cond_t;
@@ -137,6 +147,14 @@ static int lp_thread_start(lp_thread_t* t, lp_thread_fn fn, void* arg) {
     return pthread_create(t, NULL, fn, arg) == 0 ? 0 : -1;
 }
 static void lp_thread_join(lp_thread_t* t) { pthread_join(*t, NULL); }
+static pthread_once_t g_lp_net_once = PTHREAD_ONCE_INIT;
+static void lp_net_init_cb(void) {
+    av_log_set_level(AV_LOG_ERROR);
+    avformat_network_init();
+}
+static void lp_ensure_net_init(void) {
+    pthread_once(&g_lp_net_once, lp_net_init_cb);
+}
 #endif
 
 // ==================== 全局错误 ====================
@@ -303,7 +321,8 @@ typedef struct LpPlayer {
 
     lp_thread_t th_demux;
     lp_thread_t th_video;
-    int th_started;
+    int th_demux_started;
+    int th_video_started;
 } LpPlayer;
 
 static int lp_open_decoder(LpPlayer* p, AVStream* st, AVCodecContext** out);
@@ -1149,12 +1168,17 @@ LP_THREAD_FN(demux_thread_main) {
 // ==================== 打开/关闭 ====================
 static void lp_free_player(LpPlayer* p) {
     if (!p) return;
-    if (p->th_started) {
+    if (p->th_demux_started || p->th_video_started) {
         atomic_store(&p->stop_flag, 1);
         lp_wake_all(p);
-        lp_thread_join(&p->th_demux);
-        lp_thread_join(&p->th_video);
-        p->th_started = 0;
+        if (p->th_demux_started) {
+            lp_thread_join(&p->th_demux);
+            p->th_demux_started = 0;
+        }
+        if (p->th_video_started) {
+            lp_thread_join(&p->th_video);
+            p->th_video_started = 0;
+        }
     }
     if (p->device_inited) {
         if (p->device_running) { ma_device_stop(&p->device); p->device_running = 0; }
@@ -1373,12 +1397,7 @@ LP_API void* lp_open(const char* path, const char* headers) {
         lp_set_global_error("路径为空");
         return NULL;
     }
-    static int net_inited = 0;
-    if (!net_inited) {
-        av_log_set_level(AV_LOG_ERROR);
-        avformat_network_init();
-        net_inited = 1;
-    }
+    lp_ensure_net_init();
 
     LpPlayer* p = (LpPlayer*)calloc(1, sizeof(LpPlayer));
     if (!p) { lp_set_global_error("内存不足"); return NULL; }
@@ -1568,13 +1587,14 @@ LP_API void* lp_open(const char* path, const char* headers) {
         lp_free_player(p);
         return NULL;
     }
-    p->th_started = 1;
+    p->th_demux_started = 1;
     if (p->has_video) {
         if (lp_thread_start(&p->th_video, video_thread_main, p) != 0) {
             snprintf(g_last_error, sizeof(g_last_error), "创建视频线程失败");
             lp_free_player(p);
             return NULL;
         }
+        p->th_video_started = 1;
     }
     p->initialized = 1;
     // 默认加载第一条内嵌文本字幕轨（有的话）

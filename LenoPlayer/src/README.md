@@ -14,6 +14,7 @@ LenoPlayer 模块（`D:\CLeno\Leno\build\leno_module\LenoPlayer`）的原生 C �
 | `build_ffmpeg_win.sh` | 构建 FFmpeg 静态库（Git Bash + MinGW gcc，约 3-4 分钟） |
 | `build_dll.bat` | 链接发布版 `player_core.dll`（`-O2 -s`）并复制到 `../lib/win/` 与 Leno 模块目录 |
 | `build_linux.sh` | 一键构建 Linux 发布版 `player_core.so`（FFmpeg 静态 + openssl + `-Wl,-Bsymbolic`） |
+| `build_dylib.sh` | 一键构建 macOS 发布版 `player_core.dylib`（FFmpeg 8.0 静态 + Secure Transport，Universal arm64+x86_64） |
 | `tools/mkfixtures.c` | 生成测试夹具（wav / flac / mp4），见下 |
 
 ## 构建（Windows）
@@ -46,8 +47,18 @@ bash build_linux.sh
 # 验证：cd ~/Leno && ./build/leno build/leno_module/LenoPlayer/test/test_player.leno
 ```
 
-macOS 尚未构建：在 macOS 上用同套组件列表构建 FFmpeg 静态库后编出
-`lib/mac/player_core.dylib`，并给模块 `leno.toml` 补 `mac` 键。
+## 构建（macOS）
+
+```bash
+cd LenoPlayer/src
+# 默认从 release/8.0 静态构建 Universal Binary (arm64 + x86_64)，TLS 走系统 Security.framework（零 Homebrew 依赖）
+./build_dylib.sh
+# 仅构建 Apple Silicon：
+ARCHS="arm64" ./build_dylib.sh
+# 产物：../lib/mac/player_core.dylib
+```
+
+也可在仓库根目录通过 `./build_all_mac.sh --with-player` 与其余模块统一构建并生成校验清单。
 
 ## 内核模型
 
