@@ -23,8 +23,17 @@ build_dll.bat      :: → ../../lib/win/sdl3_native.dll
 ```sh
 sh build_so.sh     # → ../../lib/linux/sdl3_native.so（Linux 机器上编）
 ```
+```sh
+./build_dylib.sh   # macOS：→ ../../lib/mac/sdl3_native.dylib（arm64+x86_64 universal；由 ../build_mac.sh 调用）
+```
 产物随后同步到 `Leno/build/leno_module/LenoSDL3/lib/<platform>/`（`leno.toml` 的
 `[native-libs.sdl3_native]` 声明了 win 键；Linux 产物编出后再补 linux 键）。
+
+**macOS 专用的三份源文件**（只出现在 `build_dylib.sh`，Windows / Linux 不编）：
+`hidpi_titlebar.c`（HiDPI backingScaleFactor / 原生标题栏 / 缩放，arm64 走 `objc_msgSend` 结构体返回）、
+`callback_wx_workarounds.c`（ARM64 W^X：`NSOpenPanel` 取目录 + curl 收包）、
+`curl_variadic_wrappers.c`（ARM64 变参 libcurl 固定签名包装，与 LenoWeb 共用同一 libcurl 实例）。
+2027-01-03 起从 LenoLang 仓 `build/leno_module/*/native/macos/` 挪回本仓统一维护。
 
 ## 口径（重要）
 
